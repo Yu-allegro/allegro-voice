@@ -1,6 +1,6 @@
 # Allegro Voice
 
-A lightweight desktop player and offline recorder for Project SEKAI Live2D voice lines — no Unity required.
+A lightweight desktop player and offline recorder for Project SEKAI Live2D voice lines.
 
 `by Y.M.Z` ([Yu-allegro](https://github.com/Yu-allegro)) · `MIT`
 
