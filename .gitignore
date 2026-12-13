@@ -1,0 +1,38 @@
+# Dependencies & build outputs
+node_modules/
+app/node_modules/
+app/dist/
+app/release/
+app/.vite/
+app/tsconfig.tsbuildinfo
+releases/
+
+# Frozen backend & Python caches
+backend/build/
+backend/dist/
+backend/*.spec
+**/__pycache__/
+*.py[cod]
+.venv/
+backend/.venv/
+
+# Local unpacked desktop installs & private handover/ops files
+SekaiVoice/
+AllegroVoice/
+Allegro Voice/
+HANDOVER.md
+scripts/deploy_*.py
+
+# Local caches, logs, temp & secrets
+.cache/
+*.log
+*.tmp
+*.bak*
+.env
+.env.*
+server.json
+config.json
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

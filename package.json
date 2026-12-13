@@ -1,0 +1,19 @@
+{
+  "name": "allegro-voice",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Allegro Voice — Project SEKAI Live2D voice player & offline batch video recorder",
+  "type": "module",
+  "scripts": {
+    "dev": "npm --prefix app run dev",
+    "electron:dev": "npm --prefix app run electron:dev",
+    "build": "npm --prefix app run build",
+    "build:backend": "node scripts/build-backend.mjs",
+    "build:win": "npm --prefix app run build:win",
+    "build:win:full": "npm run build:backend && npm --prefix app run build:win",
+    "build:ota": "node scripts/build-ota.mjs",
+    "verify": "node scripts/verify.mjs",
+    "verify:fast": "node scripts/verify.mjs --fast",
+    "test": "node scripts/verify.mjs --tests-only"
+  }
+}
