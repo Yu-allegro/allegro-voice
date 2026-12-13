@@ -211,6 +211,7 @@ export class VoiceStageEngine {
     } catch {
       // fallback color will still work
     }
+    if (this.destroyed) return;
     this.applyVisualState();
     this.renderFrame();
   }
@@ -433,6 +434,7 @@ export class VoiceStageEngine {
   }
 
   async setVisualState(next: Partial<StageVisualState>): Promise<void> {
+    if (this.destroyed) return;
     const previous = this.visualState.viewport;
     this.visualState = { ...this.visualState, ...next };
     if (previous !== this.visualState.viewport) this.resizePreview();
@@ -487,6 +489,7 @@ export class VoiceStageEngine {
   }
 
   private applyVisualState(): void {
+    if (this.destroyed) return;
     this.applyModelTransform();
     const preset = this.visualState.bgPreset;
 

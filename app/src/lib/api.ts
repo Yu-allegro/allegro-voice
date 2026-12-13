@@ -4,6 +4,8 @@ import type {
   CatalogData,
   DataSourceMode,
   ExportFormat,
+  GroupCacheStatus,
+  GroupPrepareJobStatus,
   PreparedEntry,
 } from './types';
 
@@ -64,10 +66,10 @@ export class BackendClient {
     return this.jsonReq('/api/check-voices', { method: 'POST', body: JSON.stringify({ force }) });
   }
 
-  sync(mode: DataSourceMode, localServerDir?: string): Promise<CatalogData> {
+  sync(mode: DataSourceMode, localServerDir?: string, useCache = false): Promise<CatalogData> {
     return this.jsonReq('/api/sync', {
       method: 'POST',
-      body: JSON.stringify({ mode, localServerDir }),
+      body: JSON.stringify({ mode, localServerDir, useCache }),
     });
   }
 
@@ -133,6 +135,28 @@ export class BackendClient {
     return this.jsonReq('/api/export/group-text', {
       method: 'POST',
       body: JSON.stringify({ groupKey, outputDir }),
+    });
+  }
+
+  getGroupCacheStatus(groupKey: string): Promise<GroupCacheStatus> {
+    return this.jsonReq(`/api/group-cache-status?groupKey=${encodeURIComponent(groupKey)}`);
+  }
+
+  startPrepareGroup(groupKey: string): Promise<GroupPrepareJobStatus> {
+    return this.jsonReq('/api/prepare-group/start', {
+      method: 'POST',
+      body: JSON.stringify({ groupKey }),
+    });
+  }
+
+  getPrepareGroupStatus(jobId: string): Promise<GroupPrepareJobStatus> {
+    return this.jsonReq(`/api/prepare-group/status?jobId=${encodeURIComponent(jobId)}`);
+  }
+
+  cancelPrepareGroup(jobId?: string): Promise<{ ok: true }> {
+    return this.jsonReq('/api/prepare-group/cancel', {
+      method: 'POST',
+      body: JSON.stringify(jobId ? { jobId } : {}),
     });
   }
 }

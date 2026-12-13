@@ -284,6 +284,46 @@ def unpack_motion_clip(
         return out
 
 
+def unpack_motion_clips_batch(
+    bundle_bytes: bytes,
+    bundle_name: str,
+    clip_requests: list[tuple[str, dict[str, list[str]], str | Path]],
+) -> set[str]:
+    """Extract multiple AnimationClips from one motion bundle in a single UnityFS parse."""
+    resolved: set[str] = set()
+    pending: list[tuple[str, dict[str, list[str]], Path]] = []
+    for clip_name, targets, raw_out in clip_requests:
+        if not clip_name:
+            continue
+        out = Path(raw_out)
+        if out.exists() and out.stat().st_size > 20:
+            resolved.add(str(out))
+        else:
+            pending.append((clip_name, targets, out))
+
+    if not pending:
+        return resolved
+
+    u = _open_bundle(bundle_bytes, bundle_name)
+    objs = list(u.objects())
+    for clip_name, targets, out in pending:
+        with _path_lock(out):
+            if out.exists() and out.stat().st_size > 20:
+                resolved.add(str(out))
+                continue
+            clip_obj = _find_clip_object(objs, clip_name)
+            if clip_obj is None:
+                continue
+            rs_targets = unity_rs.CubismMotionTargets(
+                parameters=targets.get("parameters") or [],
+                parts=targets.get("parts") or [],
+            )
+            cm = u.read_cubism_clip_motion(clip_obj.file_index, clip_obj.path_id, targets=rs_targets)
+            _write_bytes_atomic(out, cm.json)
+            resolved.add(str(out))
+    return resolved
+
+
 _FALLBACK_IDLE_PRIORITY = (
     "w-normal01-pose",
     "w-normal01-nod",
@@ -404,6 +444,38 @@ def compute_wav_lipsync(wav_bytes: bytes, fps: int = 60) -> dict[str, Any]:
     }
 
 
+def _match_acb_track(tracks: list[dict[str, Any]], cue_name: str) -> dict[str, Any]:
+    wanted = (cue_name or "").strip().lower()
+    for t in tracks:
+        if (t.get("name") or "").strip().lower() == wanted:
+            return t
+    if wanted:
+        for t in tracks:
+            tname = (t.get("name") or "").strip().lower()
+            if wanted in tname or tname in wanted:
+                return t
+    return tracks[0]
+
+
+def _extract_acb_tracks(bundle_bytes: bytes, bundle_name: str) -> list[dict[str, Any]]:
+    u = _open_bundle(bundle_bytes, bundle_name)
+    raw_acb: bytes | None = None
+    for obj in u.objects():
+        if obj.class_id == 49 and (
+            ".acb" in (obj.name or "").lower() or ".acb" in (obj.container or "").lower()
+        ):
+            raw_acb = u.read_text(obj.file_index, obj.path_id)
+            break
+
+    if not raw_acb:
+        raise ValueError(f"语音资源缺少音频轨道：{bundle_name}")
+
+    tracks = cridecoder.decode_acb_to_wav_bytes(raw_acb)
+    if not tracks:
+        raise ValueError(f"未能从语音资源解码音频：{bundle_name}")
+    return tracks
+
+
 def unpack_voice_cue(
     bundle_bytes: bytes,
     bundle_name: str,
@@ -419,42 +491,50 @@ def unpack_voice_cue(
             lip = json.loads(lip_path.read_text(encoding="utf-8"))
             return {"wav": str(wav_path), "lipSync": lip}
 
-        u = _open_bundle(bundle_bytes, bundle_name)
-        raw_acb: bytes | None = None
-        for obj in u.objects():
-            if obj.class_id == 49 and (
-                ".acb" in (obj.name or "").lower() or ".acb" in (obj.container or "").lower()
-            ):
-                raw_acb = u.read_text(obj.file_index, obj.path_id)
-                break
-
-        if not raw_acb:
-            raise ValueError(f"语音资源缺少音频轨道：{bundle_name}")
-
-        tracks = cridecoder.decode_acb_to_wav_bytes(raw_acb)
-        if not tracks:
-            raise ValueError(f"未能从语音资源解码音频：{bundle_name}")
-
-        wanted = (cue_name or "").strip().lower()
-        matched = None
-        for t in tracks:
-            if (t.get("name") or "").strip().lower() == wanted:
-                matched = t
-                break
-        if matched is None and wanted:
-            for t in tracks:
-                tname = (t.get("name") or "").strip().lower()
-                if wanted in tname or tname in wanted:
-                    matched = t
-                    break
-        if matched is None:
-            matched = tracks[0]
-
+        tracks = _extract_acb_tracks(bundle_bytes, bundle_name)
+        matched = _match_acb_track(tracks, cue_name)
         wav_bytes = matched["data"]
         lip = compute_wav_lipsync(wav_bytes, fps=60)
         _write_bytes_atomic(wav_path, wav_bytes)
         _write_bytes_atomic(lip_path, json.dumps(lip).encode("utf-8"))
         return {"wav": str(wav_path), "lipSync": lip}
+
+
+def unpack_voice_cues_batch(
+    bundle_bytes: bytes,
+    bundle_name: str,
+    cue_targets: list[tuple[str, str | Path, str | Path]],
+) -> dict[str, dict[str, Any]]:
+    """Decode multiple cues from a single CRI ACB voice bundle without re-decoding."""
+    results: dict[str, dict[str, Any]] = {}
+    pending: list[tuple[str, Path, Path]] = []
+    for cue_name, raw_wav, raw_lip in cue_targets:
+        wav_path = Path(raw_wav)
+        lip_path = Path(raw_lip)
+        with _path_lock(wav_path):
+            if wav_path.exists() and lip_path.exists():
+                lip = json.loads(lip_path.read_text(encoding="utf-8"))
+                results[cue_name] = {"wav": str(wav_path), "lipSync": lip}
+            else:
+                pending.append((cue_name, wav_path, lip_path))
+
+    if not pending:
+        return results
+
+    tracks = _extract_acb_tracks(bundle_bytes, bundle_name)
+    for cue_name, wav_path, lip_path in pending:
+        with _path_lock(wav_path):
+            if wav_path.exists() and lip_path.exists():
+                lip = json.loads(lip_path.read_text(encoding="utf-8"))
+                results[cue_name] = {"wav": str(wav_path), "lipSync": lip}
+                continue
+            matched = _match_acb_track(tracks, cue_name)
+            wav_bytes = matched["data"]
+            lip = compute_wav_lipsync(wav_bytes, fps=60)
+            _write_bytes_atomic(wav_path, wav_bytes)
+            _write_bytes_atomic(lip_path, json.dumps(lip).encode("utf-8"))
+            results[cue_name] = {"wav": str(wav_path), "lipSync": lip}
+    return results
 
 
 def unpack_background_texture(bundle_bytes: bytes, bundle_name: str, out_png: str | Path) -> Path:

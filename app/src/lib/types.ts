@@ -101,6 +101,28 @@ export interface LipSyncData {
   rms: number[];
 }
 
+export interface GroupCacheStatus {
+  groupKey: string;
+  total: number;
+  cachedCount: number;
+  cachedEntryIds: number[];
+}
+
+export interface GroupPrepareJobStatus {
+  jobId: string;
+  groupKey: string;
+  status: 'running' | 'done' | 'cancelled' | 'error';
+  stage: 'downloading' | 'unpacking' | 'done' | 'cancelled' | 'error';
+  total: number;
+  completed: number;
+  failed: number;
+  bundlesTotal: number;
+  bundlesDone: number;
+  currentLabel: string;
+  cachedEntryIds: number[];
+  errors: string[];
+}
+
 export interface PreparedEntry {
   entry: VoiceEntry;
   modelBundle: string;

@@ -107,16 +107,25 @@ def resolve_default_model_bundle(
     asset_name: str,
     bundle_exists=None,
 ) -> str:
-    unit_suffix = UNIT_MODEL_SUFFIX.get(unit or "", "normal")
-    suffixes = ["normal", unit_suffix, "unit"] if char_id >= 21 else ["school01", "casual", "normal", "unit"]
-    first = None
-    for suffix in suffixes:
-        candidate = f"live2d/model/{asset_name}_{suffix}"
-        if first is None:
-            first = candidate
+    if char_id >= 21:
+        unit_suffix = UNIT_MODEL_SUFFIX.get(unit or "", "normal")
+        raw_candidates = [f"live2d/model/{asset_name}_{unit_suffix}"]
+        if unit_suffix != "normal" and asset_name.startswith("v2_"):
+            raw_candidates.append(f"live2d/model/{asset_name[3:]}_{unit_suffix}")
+        raw_candidates.extend([
+            f"live2d/model/{asset_name}_normal",
+            f"live2d/model/{asset_name}_unit",
+        ])
+    else:
+        raw_candidates = [
+            f"live2d/model/{asset_name}_{suffix}"
+            for suffix in ("school01", "casual", "normal", "unit")
+        ]
+    candidates = list(dict.fromkeys(raw_candidates))
+    for candidate in candidates:
         if bundle_exists is None or bundle_exists(candidate):
             return candidate
-    return first or f"live2d/model/{asset_name}_normal"
+    return candidates[0]
 
 
 def build_costumes_by_character(
@@ -128,7 +137,20 @@ def build_costumes_by_character(
     result: dict[int, list[dict[str, Any]]] = {}
     seen: dict[int, set[str]] = {}
 
-    for row in sorted(costume_2ds, key=lambda r: (r.get("character2dId", 0), r.get("seq", 0), r.get("id", 0))):
+    def _costume_sort_key(row: dict[str, Any]) -> tuple[int, int, int, int, int]:
+        c2d = c2d_by_id.get(row.get("character2dId")) or {}
+        asset = (row.get("live2dAssetbundleName") or "").strip()
+        is_v2 = bool(c2d.get("isNextGrade")) or asset.startswith("v2_")
+        is_derived = ("sub_" in asset) or ("clb" in asset) or ("april" in asset)
+        return (
+            0 if not is_derived else 1,
+            0 if is_v2 else 1,
+            int(row.get("character2dId") or 0),
+            int(row.get("seq") or 0),
+            int(row.get("id") or 0),
+        )
+
+    for row in sorted(costume_2ds, key=_costume_sort_key):
         c2d = c2d_by_id.get(row.get("character2dId"))
         if not c2d or c2d.get("characterType") != "game_character":
             continue

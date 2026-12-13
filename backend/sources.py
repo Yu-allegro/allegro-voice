@@ -1,7 +1,9 @@
 """Masterdata and AssetBundle source management (Public JP + optional local snapshot cache)."""
 from __future__ import annotations
 
+import gzip
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -13,6 +15,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from pjsk_crypto import decode_packed
 
@@ -46,12 +49,18 @@ USER_AGENT = "UnityPlayer/2022.3.62f2 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
 
 
 def _http_get(url: str, headers: dict[str, str] | None = None, timeout: int = 20) -> bytes:
-    req_headers = {"User-Agent": USER_AGENT}
+    req_headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"}
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+        raw = resp.read()
+        if (resp.headers.get("Content-Encoding") or "").strip().lower() == "gzip":
+            return gzip.decompress(raw)
+        return raw
+
+
+_DEFAULT_HTTP_GET = _http_get
 
 
 def _http_post_cookie(app_version: str, app_hash: str, timeout: int = 15) -> str:
@@ -102,9 +111,17 @@ class SourceManager:
         self.asset_base_url: str = ""
         self.cookie: str = ""
         self.cookie_ts: float = 0.0
+        self.cookie_app_version: str = ""
+        self.cookie_app_hash: str = ""
+        self.public_version_info: dict[str, Any] = {}
+        self.public_asset_base_url: str = ""
         self.local_snapshot_dir: Path | None = None
         self._local_reusable: dict[str, Path] | None = None
+        self._reusable_lock = threading.Lock()
         self._cookie_lock = threading.Lock()
+        self._download_locks_guard = threading.Lock()
+        self._download_locks: dict[str, threading.Lock] = {}
+        self._tls = threading.local()
         self.resekai_indexes: list[tuple[Path, dict[str, dict[str, Any]]]] = []
         self._load_session_from_disk()
         self._index_resekai_caches()
@@ -121,6 +138,10 @@ class SourceManager:
         cloned.asset_base_url = self.asset_base_url
         cloned.cookie = self.cookie
         cloned.cookie_ts = self.cookie_ts
+        cloned.cookie_app_version = self.cookie_app_version
+        cloned.cookie_app_hash = self.cookie_app_hash
+        cloned.public_version_info = dict(self.public_version_info)
+        cloned.public_asset_base_url = self.public_asset_base_url
         cloned.local_snapshot_dir = self.local_snapshot_dir
         return cloned
 
@@ -132,18 +153,32 @@ class SourceManager:
                 self.app_info = data.get("app_info") or {}
                 self.cookie = data.get("cookie") or ""
                 self.cookie_ts = float(data.get("cookie_ts") or 0.0)
+                self.cookie_app_version = data.get("cookie_app_version") or self.version_info.get("appVersion") or ""
+                self.cookie_app_hash = data.get("cookie_app_hash") or self.version_info.get("appHash") or ""
+                self.public_version_info = data.get("public_version_info") or (
+                    dict(self.version_info) if self.version_info.get("dataVersion") else {}
+                )
+                self.public_asset_base_url = data.get("public_asset_base_url") or data.get("asset_base_url") or ""
                 if data.get("asset_base_url"):
                     self.asset_base_url = data["asset_base_url"]
             except Exception:
                 pass
 
     def _save_session_to_disk(self) -> None:
+        pub_ver = dict(self.public_version_info) if self.public_version_info else (
+            dict(self.version_info) if self.mode == "public" and self.version_info.get("dataVersion") else {}
+        )
+        pub_base = self.public_asset_base_url or (self.asset_base_url if self.mode == "public" else "")
         payload = {
-            "version_info": self.version_info,
+            "version_info": pub_ver or self.version_info,
             "app_info": self.app_info,
             "cookie": self.cookie,
             "cookie_ts": self.cookie_ts,
-            "asset_base_url": self.asset_base_url,
+            "cookie_app_version": self.cookie_app_version,
+            "cookie_app_hash": self.cookie_app_hash,
+            "public_version_info": pub_ver,
+            "public_asset_base_url": pub_base,
+            "asset_base_url": pub_base or self.asset_base_url,
         }
         self._write_json(self.session_file, payload)
 
@@ -326,7 +361,12 @@ class SourceManager:
         mdir = self.master_root / dv
         mdir.mkdir(parents=True, exist_ok=True)
         missing_tables = [t for t in NEEDED_TABLES if not (mdir / f"{t}.json").is_file()]
-        if missing_tables:
+        manifest_path = self.manifest_root / f"{av}.bin"
+
+        def ensure_tables() -> None:
+            if not missing_tables:
+                return
+
             def fetch_table(t: str) -> None:
                 err = None
                 for base in [win_base] + [b.rstrip("/") for b in MASTER_MIRRORS if b.rstrip("/") != win_base]:
@@ -343,61 +383,99 @@ class SourceManager:
             with ThreadPoolExecutor(max_workers=4) as pool:
                 list(pool.map(fetch_table, missing_tables))
 
+        def ensure_manifest() -> None:
+            # AppInfo & Signed Cookie (reused across runs while valid)
+            if self.app_info.get("_appVersion") != app_ver or not self.app_info.get("assetbundleHostHash"):
+                url = APP_INFO_URL_FMT.format(app_version=app_ver, app_hash=app_hash)
+                raw_app = _http_get(
+                    url,
+                    headers={
+                        "Accept": "application/octet-stream",
+                        "X-App-Version": app_ver,
+                        "X-App-Hash": app_hash,
+                        "X-OS": "android",
+                        "X-Platform": "Android",
+                    },
+                    timeout=12,
+                )
+                info = decode_packed(raw_app)
+                if not isinstance(info, dict) or not info.get("assetbundleHostHash"):
+                    raise RuntimeError("解析应用资源域名失败")
+                info["_appVersion"] = app_ver
+                self.app_info = info
+
+            profile = self.app_info.get("profile") or ver_info.get("systemProfile") or "production"
+            host_hash = self.app_info["assetbundleHostHash"]
+            self.asset_base_url = f"https://{profile}-{host_hash}-assetbundle.sekai.colorfulpalette.org/{av}/{ah}/android/"
+
+            if not manifest_path.is_file():
+                # Also check optional shared cache manifest first to avoid 38MB download!
+                reused = False
+                for shared in RESEKAI_SHARED_DIRS:
+                    cand = shared / "manifest" / f"{av}.bin"
+                    if cand.is_file():
+                        manifest_path.write_bytes(cand.read_bytes())
+                        reused = True
+                        break
+                if not reused:
+                    self._ensure_cookie(force=True)
+                    info_url = f"https://{profile}-{host_hash}-assetbundle-info.sekai.colorfulpalette.org/api/version/{av}/{ah}/os/android"
+                    raw_man = _http_get(info_url, headers={"Cookie": self.cookie, "Accept": "application/octet-stream"}, timeout=90)
+                    self._write_bytes_atomic(manifest_path, raw_man)
+
+        with ThreadPoolExecutor(max_workers=2) as stage_pool:
+            fut_tables = stage_pool.submit(ensure_tables)
+            fut_manifest = stage_pool.submit(ensure_manifest)
+            fut_tables.result()
+            fut_manifest.result()
+
         self.master = self._read_master_dir(mdir)
         if not self.master.get("systemLive2ds"):
             raise ValueError("未读到有效的语音列表")
-
-        # AppInfo & Signed Cookie (reused across runs while valid)
-        if self.app_info.get("_appVersion") != app_ver or not self.app_info.get("assetbundleHostHash"):
-            url = APP_INFO_URL_FMT.format(app_version=app_ver, app_hash=app_hash)
-            raw_app = _http_get(
-                url,
-                headers={
-                    "Accept": "application/octet-stream",
-                    "X-App-Version": app_ver,
-                    "X-App-Hash": app_hash,
-                    "X-OS": "android",
-                    "X-Platform": "Android",
-                },
-                timeout=12,
-            )
-            info = decode_packed(raw_app)
-            if not isinstance(info, dict) or not info.get("assetbundleHostHash"):
-                raise RuntimeError("解析应用资源域名失败")
-            info["_appVersion"] = app_ver
-            self.app_info = info
-
-        profile = self.app_info.get("profile") or ver_info.get("systemProfile") or "production"
-        host_hash = self.app_info["assetbundleHostHash"]
-        self.asset_base_url = f"https://{profile}-{host_hash}-assetbundle.sekai.colorfulpalette.org/{av}/{ah}/android/"
-
-        manifest_path = self.manifest_root / f"{av}.bin"
-        if not manifest_path.is_file():
-            # Also check optional shared cache manifest first to avoid 38MB download!
-            reused = False
-            for shared in RESEKAI_SHARED_DIRS:
-                cand = shared / "manifest" / f"{av}.bin"
-                if cand.is_file():
-                    manifest_path.write_bytes(cand.read_bytes())
-                    reused = True
-                    break
-            if not reused:
-                self._ensure_cookie(force=True)
-                info_url = f"https://{profile}-{host_hash}-assetbundle-info.sekai.colorfulpalette.org/api/version/{av}/{ah}/os/android"
-                raw_man = _http_get(info_url, headers={"Cookie": self.cookie, "Accept": "application/octet-stream"}, timeout=30)
-                self._write_bytes_atomic(manifest_path, raw_man)
 
         decoded_man = decode_packed(manifest_path.read_bytes())
         if isinstance(decoded_man, dict) and isinstance(decoded_man.get("bundles"), dict):
             self.asset_index = decoded_man["bundles"]
 
+        self.cookie_app_version = app_ver
+        self.cookie_app_hash = app_hash
+        self.public_version_info = dict(self.version_info)
+        self.public_asset_base_url = self.asset_base_url
         self._ensure_cookie(force=False)
-        self._save_session_to_disk()
         self._write_json(self.preference_file, {"mode": "public"})
         self.mode = "public"
+        self._save_session_to_disk()
         self.local_snapshot_dir = None
         self._local_reusable = None
         return self.status()
+
+    def load_cached_public(self) -> bool:
+        """Switch back to previously synced public master & manifest without network calls."""
+        pub = self.public_version_info
+        dv = (pub.get("dataVersion") or "").strip()
+        av = (pub.get("assetVersion") or "").strip()
+        base = (self.public_asset_base_url or "").strip()
+        if not dv or not av or not base:
+            return False
+        mdir = self.master_root / dv
+        manifest_path = self.manifest_root / f"{av}.bin"
+        if not (mdir / "systemLive2ds.json").is_file() or not manifest_path.is_file():
+            return False
+        master = self._read_master_dir(mdir)
+        if not master.get("systemLive2ds"):
+            return False
+        decoded_man = decode_packed(manifest_path.read_bytes())
+        if not isinstance(decoded_man, dict) or not isinstance(decoded_man.get("bundles"), dict):
+            return False
+        self.master = master
+        self.asset_index = decoded_man["bundles"]
+        self.version_info = dict(pub)
+        self.asset_base_url = base
+        self.mode = "public"
+        self.local_snapshot_dir = None
+        self._local_reusable = None
+        self._write_json(self.preference_file, {"mode": "public"})
+        return True
 
     def sync_local_server(self) -> dict[str, Any]:
         snap_dir = self._active_snapshot()
@@ -442,7 +520,7 @@ class SourceManager:
         self.asset_base_url = manifest.get("assetBase") or ""
         self.version_info = {
             "appVersion": version.get("appVersion", ""),
-            "appHash": version.get("appHash", ""),
+            "appHash": version.get("appHash") or self.cookie_app_hash,
             "dataVersion": version.get("dataVersion", ""),
             "assetVersion": version.get("assetVersion", ""),
             "assetHash": version.get("assetHash", ""),
@@ -455,10 +533,11 @@ class SourceManager:
     @property
     def local_reusable(self) -> dict[str, Path]:
         # Don't decode every historical index to open a list or play a cached file.
-        if self._local_reusable is None:
-            self._local_reusable = (self._scan_local_reusable_snapshots(self.local_snapshot_dir)
-                                    if self.local_snapshot_dir else {})
-        return self._local_reusable
+        with self._reusable_lock:
+            if self._local_reusable is None:
+                self._local_reusable = (self._scan_local_reusable_snapshots(self.local_snapshot_dir)
+                                        if self.local_snapshot_dir else {})
+            return self._local_reusable
 
     def _scan_local_reusable_snapshots(self, current_dir: Path) -> dict[str, Path]:
         reusable: dict[str, Path] = {}
@@ -489,10 +568,18 @@ class SourceManager:
         with self._cookie_lock:
             if not force and self.cookie and (time.time() - self.cookie_ts) < 3600 * 2.5:
                 return
-            app_ver = self.version_info.get("appVersion") or ""
-            app_hash = self.version_info.get("appHash") or ""
+            app_ver = (self.version_info.get("appVersion") or self.cookie_app_version or "").strip()
+            app_hash = (self.version_info.get("appHash") or self.cookie_app_hash or "").strip()
             if not app_ver or not app_hash:
-                raise RuntimeError("请先同步日服公开数据后再下载资源")
+                ver_info, _ = self._public_version()
+                app_ver = str(ver_info.get("appVersion") or "").strip()
+                app_hash = str(ver_info.get("appHash") or "").strip()
+                if not app_ver or not app_hash:
+                    raise RuntimeError("请先同步日服公开数据后再下载资源")
+                self.cookie_app_version = app_ver
+                self.cookie_app_hash = app_hash
+                if not self.version_info.get("appHash"):
+                    self.version_info = {**self.version_info, "appVersion": app_ver, "appHash": app_hash}
             self.cookie = _http_post_cookie(app_ver, app_hash)
             self.cookie_ts = time.time()
 
@@ -519,6 +606,69 @@ class SourceManager:
                 return cand
         return None
 
+    def _bundle_lock(self, bundle_name: str) -> threading.Lock:
+        with self._download_locks_guard:
+            lock = self._download_locks.get(bundle_name)
+            if lock is None:
+                lock = threading.Lock()
+                self._download_locks[bundle_name] = lock
+            return lock
+
+    def _bundle_cache_path(self, bundle_name: str) -> Path:
+        entry = self.asset_index.get(bundle_name)
+        cache_key = hashlib.sha256(f"{bundle_name}|{entry.get('hash', '') if entry else ''}".encode()).hexdigest()
+        return self.bundles_root / cache_key
+
+    def is_bundle_cached_locally(self, bundle_name: str) -> bool:
+        if not bundle_name:
+            return False
+        if self.mode == "local" and self.local_snapshot_dir:
+            key = hashlib.sha256(bundle_name.encode()).hexdigest()
+            if (self.local_snapshot_dir / "assets" / key).is_file():
+                return True
+            if bundle_name in self.local_reusable and self.local_reusable[bundle_name].is_file():
+                return True
+        if self._bundle_cache_path(bundle_name).is_file():
+            return True
+        return self._find_in_resekai(bundle_name) is not None
+
+    def _cdn_get(self, url: str, cookie: str, timeout: int = 45) -> bytes:
+        if _http_get is not _DEFAULT_HTTP_GET or urllib.request.getproxies():
+            return _http_get(url, headers={"Cookie": cookie}, timeout=timeout)
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        req_path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        conns: dict[tuple[str, int, str], http.client.HTTPConnection] | None = getattr(self._tls, "conns", None)
+        if conns is None:
+            conns = {}
+            self._tls.conns = conns
+        key = (host, port, parsed.scheme)
+        conn = conns.get(key)
+        if conn is None:
+            conn = (
+                http.client.HTTPSConnection(host, port, timeout=timeout)
+                if parsed.scheme == "https"
+                else http.client.HTTPConnection(host, port, timeout=timeout)
+            )
+            conns[key] = conn
+        try:
+            conn.request("GET", req_path, headers={"User-Agent": USER_AGENT, "Cookie": cookie, "Connection": "keep-alive"})
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status >= 400:
+                raise urllib.error.HTTPError(url, resp.status, resp.reason, resp.headers, None)
+            return body
+        except urllib.error.HTTPError:
+            raise
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conns.pop(key, None)
+            raise
+
     def get_bundle_bytes(self, bundle_name: str) -> bytes:
         """Resolve bundle from local caches first, falling back to official CDN download."""
         if not bundle_name:
@@ -534,9 +684,7 @@ class SourceManager:
                 return self.local_reusable[bundle_name].read_bytes()
 
         # 2. Local bundle cache (versioned by manifest hash when known)
-        entry = self.asset_index.get(bundle_name)
-        cache_key = hashlib.sha256(f"{bundle_name}|{entry.get('hash', '') if entry else ''}".encode()).hexdigest()
-        cached_path = self.bundles_root / cache_key
+        cached_path = self._bundle_cache_path(bundle_name)
         if cached_path.is_file():
             return cached_path.read_bytes()
 
@@ -545,27 +693,38 @@ class SourceManager:
         if resekai_path is not None:
             return resekai_path.read_bytes()
 
-        # 4. Download from official CDN
+        # 4. Download from official CDN (serialized per bundle, Keep-Alive + transient retry)
         if not self.asset_base_url:
             raise RuntimeError(f"资源尚未同步，无法下载 {bundle_name}")
         if self.asset_index and bundle_name not in self.asset_index:
             raise FileNotFoundError(f"资源清单中不存在 {bundle_name}")
 
-        url = self.asset_base_url.rstrip("/") + "/" + bundle_name.lstrip("/")
-        for attempt in range(2):
-            previous_ts = self.cookie_ts
-            self._ensure_cookie(force=(attempt > 0))
-            if self.mode == "public" and self.cookie_ts != previous_ts:
-                with self._cookie_lock:
-                    self._save_session_to_disk()
-            try:
-                raw = _http_get(url, headers={"Cookie": self.cookie}, timeout=45)
-                self._write_bytes_atomic(cached_path, raw)
-                return raw
-            except urllib.error.HTTPError as err:
-                if err.code == 403 and attempt == 0:
-                    continue
-                raise RuntimeError(f"下载资源 {bundle_name} 失败：HTTP {err.code}") from err
+        with self._bundle_lock(bundle_name):
+            if cached_path.is_file():
+                return cached_path.read_bytes()
+            url = self.asset_base_url.rstrip("/") + "/" + bundle_name.lstrip("/")
+            last_was_403 = False
+            for attempt in range(3):
+                previous_ts = self.cookie_ts
+                self._ensure_cookie(force=last_was_403)
+                if self.cookie_ts != previous_ts:
+                    with self._cookie_lock:
+                        self._save_session_to_disk()
+                last_was_403 = False
+                try:
+                    raw = self._cdn_get(url, self.cookie, timeout=45)
+                    self._write_bytes_atomic(cached_path, raw)
+                    return raw
+                except urllib.error.HTTPError as err:
+                    if err.code == 403 and attempt < 2:
+                        last_was_403 = True
+                        continue
+                    raise RuntimeError(f"下载资源 {bundle_name} 失败：HTTP {err.code}") from err
+                except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as err:
+                    if attempt < 2:
+                        time.sleep(0.25 * (attempt + 1))
+                        continue
+                    raise RuntimeError(f"下载资源 {bundle_name} 失败：{err}") from err
         raise RuntimeError(f"下载资源 {bundle_name} 失败")
 
     def status(self) -> dict[str, Any]:

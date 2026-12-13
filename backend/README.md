@@ -9,18 +9,22 @@ Local Python 3 HTTP loopback server (`127.0.0.1`, ephemeral port) supplying PJSK
 ### HTTP Server & App State (`sekai_voice_backend.py`)
 
 - CLI entrypoint: `main(argv=None) -> int` accepting `--port <int=0>`, `--token <str>`, `--cache-dir <path>`, `--local-server-dir <path>`, `--ffmpeg-path <path>`, `--self-test`. Reads `ALLEGRO_VOICE_TOKEN` from environment when provided and prints `READY {"port":<int>,"pid":<int>}` to stdout once bound to `127.0.0.1`.
-- State coordinator: `VoiceAppState(cache_dir, local_server_dir, token, ffmpeg_path=None)` with `rebuild_catalog(updated=None)`, `status_dict()`, `validate_audio_path(audio_path)`, and `prepare_entry(entry_id, costume_bundle=None, bg_bundle=None)`.
+- State coordinator: `VoiceAppState(cache_dir, local_server_dir, token, ffmpeg_path=None)` with `rebuild_catalog(updated=None)`, `status_dict()`, `validate_audio_path(audio_path)`, `prepare_entry(entry_id, costume_bundle=None, bg_bundle=None)`, `group_cache_status(group_key)`, `start_prepare_group(group_key)`, `get_prepare_group_status(job_id)`, and `cancel_prepare_group(job_id=None)`.
 - HTTP API (`make_handler(state, server_ref=None)`):
   - `OPTIONS *` -> `204` CORS preflight (restricted to `ALLOWED_ORIGINS`: `app://local`, `http://localhost:5178`, `http://127.0.0.1:5178`; headers `Content-Type, X-AllegroVoice-Token, X-SekaiVoice-Token, X-Frame-Count`).
   - `GET /api/health` (unauthenticated) -> `{ ok: true, ready }`.
   - Authenticated routes (require `X-AllegroVoice-Token`, `X-SekaiVoice-Token`, or `?token=` query parameter verified with `secrets.compare_digest`, else `401`):
     - `GET /api/status` -> `{ ok: true, status }` (includes `ffmpegAvailable` and `ffmpegPath`).
     - `GET /api/catalog` -> `{ ok: true, birthdayGroups, otherGroups, costumesByChar, status }`
+    - `GET /api/group-cache-status?groupKey=<key>` -> `{ ok: true, groupKey, total, cachedCount, cachedEntryIds }`
+    - `GET /api/prepare-group/status?jobId=<id>` -> `{ ok: true, jobId, groupKey, status, stage, total, completed, failed, bundlesTotal, bundlesDone, currentLabel, cachedEntryIds, errors }`
     - `GET /api/assets/<rel>` -> serves unpacked model/motion/voice/background files strictly inside `<cache_dir>/unpacked/`.
-    - `POST /api/shutdown` -> cancels active export jobs and stops the loopback HTTP server.
+    - `POST /api/shutdown` -> cancels active prefetch/export jobs and stops the loopback HTTP server.
     - `POST /api/check-voices` (`{ force?: bool }`) -> `{ ok: true, count }`
-    - `POST /api/sync` (`{ mode?: "public"|"local", localServerDir?: str }`) -> `{ ok: true, status, ...catalog }`
+    - `POST /api/sync` (`{ mode?: "public"|"local", localServerDir?: str, useCache?: bool }`) -> `{ ok: true, status, ...catalog }`
     - `POST /api/prepare-entry` (`{ entryId, costumeBundle?, bgBundle? }`) -> `{ ok: true, entry, modelBundle, modelUrl, motionUrl, expressionUrl, voiceUrl, voicePath, lipSync, bgUrl }`
+    - `POST /api/prepare-group/start` (`{ groupKey }`) -> `{ ok: true, ...jobStatus }`
+    - `POST /api/prepare-group/cancel` (`{ jobId? }`) / `POST /api/prepare-group/cancel/<job_id>` -> `{ ok: true }`
     - `POST /api/export/start` (`{ width, height, fps=60, format, audioPath, outputPath, durationSec, vflip=true, hardware=true, encoded=false }`) -> `{ ok: true, jobId, outputPath, encoder }` (`audioPath` must resolve inside `<cache_dir>/unpacked/`).
     - `POST /api/export/frames/<job_id>` (binary body up to 256 MiB; optional `X-Frame-Count` header) -> `{ ok: true, framesWritten }`
     - `POST /api/export/finish/<job_id>` -> `{ ok: true, outputPath, bytes, frames, elapsedSec }`
@@ -30,8 +34,8 @@ Local Python 3 HTTP loopback server (`127.0.0.1`, ephemeral port) supplying PJSK
 ### Core Backend Modules
 
 - **`catalog.py`**: `sanitize_filename`, `resolve_char_asset_name`, `resolve_motion_bundle_candidates`, `resolve_default_model_bundle`, `build_costumes_by_character`, `build_catalog`, `export_group_text` (writes `<group_key>.txt` and `<group_key>.json`).
-- **`sources.py`**: `SourceManager(cache_dir, local_server_dir=None)` exposing `has_local_server`, `clone_for_sync`, `load_cached`, `check_voice_updates`, `sync_public`, `sync_local_server`, `bundle_exists`, `get_bundle_bytes`, `status`, and lazy property `local_reusable`.
-- **`unpacker.py`**: `UNITY_VERSION = "2022.3.62f2"`, `parse_moc3_ids`, `unpack_live2d_model`, `unpack_motion_clip`, `unpack_fallback_idle_clip`, `compute_wav_lipsync`, `unpack_voice_cue`, `unpack_background_texture` (all guarded by per-path locks and atomic file replacements).
+- **`sources.py`**: `SourceManager(cache_dir, local_server_dir=None)` exposing `has_local_server`, `clone_for_sync`, `load_cached`, `load_cached_public`, `check_voice_updates`, `sync_public`, `sync_local_server`, `bundle_exists`, `is_bundle_cached_locally`, `get_bundle_bytes` (with per-bundle lock and Keep-Alive HTTPS), `status`, and lazy property `local_reusable`.
+- **`unpacker.py`**: `UNITY_VERSION = "2022.3.62f2"`, `parse_moc3_ids`, `unpack_live2d_model`, `unpack_motion_clip`, `unpack_motion_clips_batch`, `unpack_fallback_idle_clip`, `compute_wav_lipsync`, `unpack_voice_cue`, `unpack_voice_cues_batch`, `unpack_background_texture` (all guarded by per-path locks and atomic file replacements).
 - **`exporter.py`**: `find_ffmpeg`, `probe_ffmpeg`, `choose_h264` (`@lru_cache(maxsize=16)`), `H264_OPTIONS`, `ExportJob`, `ExportManager` (`start`, `write_frames`, `finish`, `cancel`, `cancel_all`).
 - **`pjsk_crypto.py`**: PJSK JP AES-128-CBC + PKCS7 + MessagePack helpers (`decrypt_aes_cbc`, `encrypt_aes_cbc`, `decode_packed`, `encode_packed`) and `deobfuscate_bundle`.
 

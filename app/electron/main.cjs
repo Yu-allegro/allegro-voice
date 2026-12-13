@@ -126,8 +126,11 @@ function migrateLegacyUserData() {
   if (isSmokeTest) return;
   const { base, configFile } = userPaths();
   if (fs.existsSync(configFile)) return;
-  const legacyConfig = path.join(path.dirname(base), 'SekaiVoice', 'config.json');
-  if (!fs.existsSync(legacyConfig)) return;
+  const appDataRoot = path.dirname(base);
+  const legacyConfig = ['sekai-voice-app', 'SekaiVoice']
+    .map((dir) => path.join(appDataRoot, dir, 'config.json'))
+    .find((fp) => fs.existsSync(fp));
+  if (!legacyConfig) return;
   try {
     const raw = JSON.parse(fs.readFileSync(legacyConfig, 'utf-8'));
     if (!raw || typeof raw !== 'object') return;
@@ -439,6 +442,7 @@ function createWindow() {
   mainWindow.loadURL('app://local/index.html');
 
   if (isSmokeTest) {
+    let smokeConsoleError = null;
     const failTimer = setTimeout(() => {
       console.error('Smoke test timed out');
       stopBackend();
@@ -447,8 +451,16 @@ function createWindow() {
 
     mainWindow.webContents.on('console-message', (ev) => {
       if (typeof ev?.level === 'number' && ev.level >= 3) {
-        console.error('Renderer console error:', ev.message);
+        smokeConsoleError = ev.message || 'Renderer console error';
+        console.error('Renderer console error:', smokeConsoleError);
       }
+    });
+
+    mainWindow.webContents.on('render-process-gone', (_ev, details) => {
+      clearTimeout(failTimer);
+      console.error('Smoke test renderer crashed:', details?.reason || 'unknown');
+      stopBackend();
+      app.exit(1);
     });
 
     mainWindow.webContents.once('did-finish-load', async () => {
@@ -456,10 +468,23 @@ function createWindow() {
         if (!backendConn) throw new Error('Missing backend connection');
         const h = await fetch(`${backendConn.baseUrl}/api/health`);
         if (!h.ok) throw new Error(`Backend health HTTP ${h.status}`);
-        const readyOk = await mainWindow.webContents.executeJavaScript(
-          'Boolean(window.Live2DCubismCore && document.getElementById("root"))',
-        );
-        if (!readyOk) throw new Error('Live2DCubismCore or root element missing');
+        let rendered = false;
+        for (let i = 0; i < 50; i++) {
+          if (smokeConsoleError) {
+            throw new Error(`Renderer console error: ${smokeConsoleError}`);
+          }
+          rendered = await mainWindow.webContents.executeJavaScript(
+            'Boolean(window.Live2DCubismCore && (document.getElementById("root")?.childElementCount ?? 0) > 0)',
+          );
+          if (rendered) break;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        if (!rendered) {
+          throw new Error('Live2DCubismCore missing or React root remained empty');
+        }
+        if (smokeConsoleError) {
+          throw new Error(`Renderer console error: ${smokeConsoleError}`);
+        }
         clearTimeout(failTimer);
         setTimeout(() => {
           stopBackend();

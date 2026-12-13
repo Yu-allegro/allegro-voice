@@ -23,7 +23,13 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from catalog import build_catalog, export_group_text, resolve_char_asset_name  # noqa: E402
+from catalog import (  # noqa: E402
+    build_catalog,
+    build_costumes_by_character,
+    export_group_text,
+    resolve_char_asset_name,
+    resolve_default_model_bundle,
+)
 from exporter import ExportManager, find_ffmpeg  # noqa: E402
 from pjsk_crypto import decode_packed, deobfuscate_bundle, encode_packed  # noqa: E402
 from sekai_voice_backend import VoiceAppState, make_handler, main as backend_main  # noqa: E402
@@ -133,6 +139,7 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(bg["title"], "一歌 2026 誕生日")
         self.assertEqual(len(bg["entries"]), 2)
         self.assertEqual(bg["entries"][1]["speakerLabel"], "初音ミク (Vivid BAD SQUAD)")
+        self.assertEqual(bg["entries"][1]["modelBundleName"], "live2d/model/21miku_street")
         self.assertEqual(len(cat["otherGroups"]), 1)
         self.assertEqual(len(cat["costumesByChar"]["1"]), 2)
 
@@ -181,6 +188,52 @@ class CatalogTests(unittest.TestCase):
         entry = cat["birthdayGroups"][0]["entries"][0]
         self.assertEqual(entry["motionBundleName"], "live2d/motion/v2_01ichika_motion_base")
         self.assertEqual(entry["motionBundleFallbacks"], ["live2d/motion/01ichika_motion_base"])
+
+    def test_resolve_default_model_bundle_virtual_singer_units(self):
+        existing = {
+            "live2d/model/v2_21miku_normal",
+            "live2d/model/v2_21miku_idol",
+            "live2d/model/v2_21miku_band",
+            "live2d/model/v2_21miku_street",
+            "live2d/model/v2_21miku_wonder",
+            "live2d/model/v2_21miku_night",
+            "live2d/model/22rin_idol",
+            "live2d/model/v2_22rin_normal",
+            "live2d/model/v2_01ichika_school01",
+            "live2d/model/v2_08shizuku_casual",
+        }
+        exists = existing.__contains__
+        self.assertEqual(resolve_default_model_bundle(21, "idol", "v2_21miku", exists), "live2d/model/v2_21miku_idol")
+        self.assertEqual(resolve_default_model_bundle(21, "light_sound", "v2_21miku", exists), "live2d/model/v2_21miku_band")
+        self.assertEqual(resolve_default_model_bundle(21, "street", "v2_21miku", exists), "live2d/model/v2_21miku_street")
+        self.assertEqual(resolve_default_model_bundle(21, "theme_park", "v2_21miku", exists), "live2d/model/v2_21miku_wonder")
+        self.assertEqual(resolve_default_model_bundle(21, "school_refusal", "v2_21miku", exists), "live2d/model/v2_21miku_night")
+        self.assertEqual(resolve_default_model_bundle(21, "piapro", "v2_21miku", exists), "live2d/model/v2_21miku_normal")
+        # Fallback to v1 unit model before v2 normal when v2 unit model does not exist
+        self.assertEqual(resolve_default_model_bundle(22, "idol", "v2_22rin", exists), "live2d/model/22rin_idol")
+        # Fallback to normal when neither v2 nor v1 unit model exists
+        self.assertEqual(resolve_default_model_bundle(22, "street", "v2_22rin", exists), "live2d/model/v2_22rin_normal")
+        # Regular characters keep school01 -> casual priority
+        self.assertEqual(resolve_default_model_bundle(1, "light_sound", "v2_01ichika", exists), "live2d/model/v2_01ichika_school01")
+        self.assertEqual(resolve_default_model_bundle(8, "idol", "v2_08shizuku", exists), "live2d/model/v2_08shizuku_casual")
+
+    def test_costumes_by_character_prefers_v2(self):
+        c2ds = [
+            {"id": 21, "characterType": "game_character", "characterId": 21, "unit": "piapro", "isNextGrade": False, "assetName": "21miku"},
+            {"id": 25, "characterType": "game_character", "characterId": 21, "unit": "idol", "isNextGrade": False, "assetName": "21miku"},
+            {"id": 429, "characterType": "game_character", "characterId": 21, "unit": "idol", "isNextGrade": True, "assetName": "v2_21miku"},
+        ]
+        costumes = [
+            {"id": 87, "character2dId": 25, "seq": None, "name": "偶像", "live2dAssetbundleName": "21miku_idol"},
+            {"id": 429, "character2dId": 429, "seq": None, "name": "偶像 v2", "live2dAssetbundleName": "v2_21miku_idol"},
+            {"id": 218, "character2dId": 21, "seq": None, "name": "联动", "live2dAssetbundleName": "clb01_21miku"},
+        ]
+        by_char = build_costumes_by_character(costumes, c2ds)
+        bundles = [c["bundleName"] for c in by_char[21]]
+        self.assertEqual(
+            bundles,
+            ["live2d/model/v2_21miku_idol", "live2d/model/21miku_idol", "live2d/model/clb01_21miku"],
+        )
 
 
 class UnpackerAndExporterTests(unittest.TestCase):
@@ -360,7 +413,170 @@ class UnpackerAndExporterTests(unittest.TestCase):
                     st = json.loads(resp.read().decode("utf-8"))
                     self.assertTrue(st["ok"])
                     self.assertIn("ffmpegAvailable", st["status"])
+
+                req_cat = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/catalog",
+                    headers={"Origin": "app://local", "X-AllegroVoice-Token": "secret123"},
+                )
+                with urllib.request.urlopen(req_cat, timeout=5) as resp:
+                    cat = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(cat["ok"])
+                    self.assertEqual(cat["birthdayGroups"], [])
+                    self.assertEqual(cat["otherGroups"], [])
+                    self.assertEqual(cat["costumesByChar"], {})
             finally:
+                server.shutdown()
+                server.server_close()
+
+
+class GroupPrefetchTests(unittest.TestCase):
+    def _seed_master_state(self, root: Path) -> VoiceAppState:
+        state = VoiceAppState(root, local_server_dir=None, token="secret123")
+        state.sources.master = {
+            "gameCharacters": [
+                {"id": 1, "firstName": "星乃", "givenName": "一歌", "supportUnitType": "none"},
+                {"id": 21, "firstName": "", "givenName": "初音ミク", "supportUnitType": "full"},
+            ],
+            "character2ds": [
+                {"id": 278, "characterType": "game_character", "characterId": 1, "unit": "light_sound", "isNextGrade": True, "assetName": "v2_01ichika"},
+                {"id": 479, "characterType": "game_character", "characterId": 21, "unit": "idol", "isNextGrade": True, "assetName": "v2_21miku"},
+            ],
+            "costume2ds": [],
+            "systemLive2ds": [
+                {
+                    "id": 7441,
+                    "characterId": 1,
+                    "unit": "light_sound",
+                    "serif": "テスト1",
+                    "voice": "system_birthday_008_add2026_001",
+                    "motion": "w-normal03-tilthead",
+                    "expression": "face_smile_02",
+                    "assetbundleName": "voicepack_birth_08_2026",
+                    "publishedAt": 1796482800000,
+                    "closedAt": 1796569199000,
+                    "specialSeasonId": 0,
+                },
+                {
+                    "id": 7460,
+                    "characterId": 21,
+                    "unit": "idol",
+                    "serif": "テスト2",
+                    "voice": "partvoice_20_021_idol",
+                    "motion": "w-normal04-tilthead",
+                    "expression": "face_idol_smile_03",
+                    "assetbundleName": "voicepack_21_idol",
+                    "publishedAt": 1796482800000,
+                    "closedAt": 1796569199000,
+                    "specialSeasonId": 0,
+                },
+            ],
+        }
+        state.rebuild_catalog()
+        return state
+
+    def _populate_unpacked(self, state: VoiceAppState, entry: dict, *, with_ready: bool = True) -> None:
+        paths = state.entry_paths(entry)
+        m_dir = paths["m_dir"]
+        m_dir.mkdir(parents=True, exist_ok=True)
+        (m_dir / "model.model3.json").write_text("{}", encoding="utf-8")
+        (m_dir / "targets.json").write_text(json.dumps({"parameters": ["ParamAngleX"], "parts": ["PartBody"]}), encoding="utf-8")
+        mo_hash = hashlib.sha1(f"{paths['motion_bundle']}|{paths['m_hash']}".encode()).hexdigest()[:12]
+        mo_dir = state.unpacked_dir / "motions" / mo_hash
+        mo_dir.mkdir(parents=True, exist_ok=True)
+        if entry.get("motion"):
+            (mo_dir / f"body_{entry['motion'].lower()}.motion3.json").write_text('{"Meta":{"CurveCount":1},"Curves":[]}', encoding="utf-8")
+        if entry.get("expression"):
+            (mo_dir / f"face_{entry['expression'].lower()}.motion3.json").write_text('{"Meta":{"CurveCount":1},"Curves":[]}', encoding="utf-8")
+        paths["wav_path"].parent.mkdir(parents=True, exist_ok=True)
+        paths["wav_path"].write_bytes(make_sine_wav())
+        paths["lip_path"].write_text(json.dumps({"fps": 60, "durationSec": 0.5, "rms": [0.2]}), encoding="utf-8")
+        if with_ready:
+            paths["ready_path"].parent.mkdir(parents=True, exist_ok=True)
+            paths["ready_path"].write_bytes(b"1")
+
+    def test_prepare_entry_fast_path_skips_bundle_fetch_and_group_endpoints(self):
+        import time
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._seed_master_state(Path(tmp))
+            e1 = state.entries_by_id[7441]
+            e2 = state.entries_by_id[7460]
+            self.assertEqual(e2["modelBundleName"], "live2d/model/v2_21miku_idol")
+            self._populate_unpacked(state, e1, with_ready=True)
+
+            # Fast-path prepare_entry for fully unpacked entry + pre-unpacked bg avoids any get_bundle_bytes call
+            bg_hash = hashlib.sha1(b"area/common_bg").hexdigest()[:10]
+            bg_file = state.unpacked_dir / "backgrounds" / f"common_bg_{bg_hash}.png"
+            bg_file.parent.mkdir(parents=True, exist_ok=True)
+            bg_file.write_bytes(b"PNG" + b"\x00" * 128)
+            with patch.object(state.sources, "get_bundle_bytes", side_effect=AssertionError("should not fetch")) as mock_get:
+                res = state.prepare_entry(7441)
+                self.assertEqual(mock_get.call_count, 0)
+                self.assertIn("/api/assets/", res["modelUrl"])
+                self.assertIsNotNone(res["bgUrl"])
+
+            server_ref: list[ThreadingHTTPServer] = []
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state, server_ref))
+            server_ref.append(server)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            headers = {"X-AllegroVoice-Token": "secret123", "Content-Type": "application/json"}
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/group-cache-status?groupKey=birthday_2026_008",
+                    headers={"X-AllegroVoice-Token": "secret123"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    status_before = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(status_before["total"], 2)
+                self.assertEqual(status_before["cachedCount"], 1)
+                self.assertEqual(status_before["cachedEntryIds"], [7441])
+
+                def fake_prepare(eid: int, costume_bundle=None, bg_bundle=None):
+                    self._populate_unpacked(state, state.entries_by_id[eid], with_ready=True)
+                    return {"entry": state.entries_by_id[eid]}
+
+                with patch.object(state.sources, "get_bundle_bytes", return_value=b"bundle"), \
+                     patch("sekai_voice_backend.unpack_live2d_model", side_effect=lambda *_a, **_kw: {"targets": {"parameters": [], "parts": []}}), \
+                     patch("sekai_voice_backend.unpack_voice_cues_batch", return_value={}), \
+                     patch("sekai_voice_backend.unpack_motion_clips_batch", return_value=set()), \
+                     patch.object(state, "prepare_entry", side_effect=fake_prepare):
+                    start_req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/prepare-group/start",
+                        data=json.dumps({"groupKey": "birthday_2026_008"}).encode("utf-8"),
+                        method="POST",
+                        headers=headers,
+                    )
+                    with urllib.request.urlopen(start_req, timeout=5) as resp:
+                        job = json.loads(resp.read().decode("utf-8"))
+                    job_id = job["jobId"]
+
+                    deadline = time.time() + 5.0
+                    while job["status"] == "running" and time.time() < deadline:
+                        time.sleep(0.05)
+                        poll_req = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/api/prepare-group/status?jobId={job_id}",
+                            headers={"X-AllegroVoice-Token": "secret123"},
+                        )
+                        with urllib.request.urlopen(poll_req, timeout=5) as resp:
+                            job = json.loads(resp.read().decode("utf-8"))
+
+                self.assertEqual(job["status"], "done")
+                self.assertEqual(job["completed"], 2)
+                self.assertEqual(set(job["cachedEntryIds"]), {7441, 7460})
+
+                cancel_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/prepare-group/cancel",
+                    data=json.dumps({"jobId": job_id}).encode("utf-8"),
+                    method="POST",
+                    headers=headers,
+                )
+                with urllib.request.urlopen(cancel_req, timeout=5) as resp:
+                    self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
+            finally:
+                state.cancel_prepare_group(wait=True)
                 server.shutdown()
                 server.server_close()
 

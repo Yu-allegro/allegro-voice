@@ -13,7 +13,7 @@ Core frontend data contracts, authenticated local-backend HTTP client, and deter
 ### `types.ts`
 
 - Unions: `DataSourceMode` (`'public' | 'local'`), `BackgroundPreset` (`'archive' | 'home' | 'transparent' | 'green' | 'blue' | 'custom'`), `ExportFormat` (`'mp4' | 'webm_alpha' | 'mov_alpha'`), `ExportResolution` (`'1080p' | '1440p' | '4k' | 'portrait' | 'birthday'`).
-- Domain types: `BackendConnection`, `AppInfo`, `AppConfig`, `SourceStatus`, `VoiceEntry`, `VoiceGroup`, `CostumeItem`, `CatalogData`, `LipSyncData`, `PreparedEntry`, `UpdateManifest`, `UpdateCheckResult`, `AllegroVoiceBridge`.
+- Domain types: `BackendConnection`, `AppInfo`, `AppConfig`, `SourceStatus`, `VoiceEntry`, `VoiceGroup`, `CostumeItem`, `CatalogData`, `LipSyncData`, `PreparedEntry`, `GroupCacheStatus`, `GroupPrepareJobStatus`, `UpdateManifest`, `UpdateCheckResult`, `AllegroVoiceBridge`.
 - Global augmentation: `Window.allegroVoice?: AllegroVoiceBridge` and `Window.sekaiVoice?: AllegroVoiceBridge`.
 
 ### `api.ts`
@@ -25,13 +25,17 @@ Core frontend data contracts, authenticated local-backend HTTP client, and deter
   - `resolveAssetUrl(relOrFullUrl: string | null): string | null`
   - `getCatalog(): Promise<CatalogData>`
   - `checkVoices(force = false): Promise<{ count: number }>`
-  - `sync(mode: DataSourceMode, localServerDir?: string): Promise<CatalogData>`
+  - `sync(mode: DataSourceMode, localServerDir?: string, useCache = false): Promise<CatalogData>`
   - `prepareEntry(entryId: number, costumeBundle?: string): Promise<PreparedEntry>`
   - `startExport(params): Promise<{ jobId: string; encoder: string; outputPath: string }>`
   - `sendExportFrames(jobId: string, bytes: Uint8Array, frames?: number): Promise<void>`
   - `finishExport(jobId: string): Promise<{ ok: true; outputPath: string; bytes: number; frames: number; elapsedSec: number }>`
   - `cancelExport(jobId: string): Promise<{ ok: true }>`
   - `exportGroupText(groupKey: string, outputDir: string): Promise<{ txtPath: string; jsonPath: string }>`
+  - `getGroupCacheStatus(groupKey: string): Promise<GroupCacheStatus>`
+  - `startPrepareGroup(groupKey: string): Promise<GroupPrepareJobStatus>`
+  - `getPrepareGroupStatus(jobId: string): Promise<GroupPrepareJobStatus>`
+  - `cancelPrepareGroup(jobId?: string): Promise<{ ok: true }>`
 
 ### `timeline.ts`
 

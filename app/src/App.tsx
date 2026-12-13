@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
+  CheckCircle2,
   Download,
   Film,
   FolderOpen,
@@ -25,6 +27,7 @@ import type {
   DataSourceMode,
   ExportFormat,
   ExportResolution,
+  GroupPrepareJobStatus,
   PreparedEntry,
   SourceStatus,
   VoiceEntry,
@@ -98,6 +101,8 @@ export function App() {
   const [prepared, setPrepared] = useState<PreparedEntry | null>(null);
   const [loadingEntry, setLoadingEntry] = useState(false);
   const [selectedCostume, setSelectedCostume] = useState<string>('');
+  const [cachedEntryIds, setCachedEntryIds] = useState<Set<number>>(() => new Set());
+  const [prefetchJob, setPrefetchJob] = useState<GroupPrepareJobStatus | null>(null);
 
   // Visual stage options
   const [bgPreset, setBgPreset] = useState<BackgroundPreset>('archive');
@@ -216,7 +221,7 @@ export function App() {
     setSourceMode(cat.status.mode);
     if (cat.status.ready) {
       setStatusTip(`就绪 · 数据版本 ${cat.status.dataVersion}`);
-      const firstGroup = cat.birthdayGroups[0] || cat.otherGroups[0];
+      const firstGroup = cat.birthdayGroups?.[0] || cat.otherGroups?.[0];
       if (firstGroup) {
         setSelectedGroupKey(firstGroup.key);
         if (firstGroup.entries[0]) {
@@ -277,7 +282,7 @@ export function App() {
 
   const groups = useMemo(() => {
     if (!catalog) return [];
-    const list = tab === 'birthday' ? catalog.birthdayGroups : catalog.otherGroups;
+    const list = (tab === 'birthday' ? catalog.birthdayGroups : catalog.otherGroups) ?? [];
     const q = search.trim().toLowerCase();
     if (!q) return list;
     return list.filter(
@@ -308,7 +313,7 @@ export function App() {
 
   const characterCostumes = useMemo(() => {
     if (!catalog || !activeEntry) return [];
-    return catalog.costumesByChar[String(activeEntry.characterId)] || [];
+    return catalog.costumesByChar?.[String(activeEntry.characterId)] || [];
   }, [catalog, activeEntry]);
 
   const totalSpanSec = useMemo(() => {
@@ -336,6 +341,7 @@ export function App() {
       const seq = ++loadEntrySeqRef.current;
       stopPreviewLoop();
       setLoadingEntry(true);
+      setSelectedCostume(costumeOverride || entry.modelBundleName);
       setStatusTip(`正在准备 ${entry.speakerLabel}...`);
       try {
         const res = await backend.prepareEntry(entry.id, costumeOverride || undefined);
@@ -349,6 +355,14 @@ export function App() {
         setSelectedCostume(res.modelBundle);
         setBubbleText(res.entry.serif);
         setCurrentTime(0);
+        if (!costumeOverride) {
+          setCachedEntryIds((prev) => {
+            if (prev.has(entry.id)) return prev;
+            const next = new Set(prev);
+            next.add(entry.id);
+            return next;
+          });
+        }
         if (engineRef.current) {
           await engineRef.current.loadEntry(res);
         }
@@ -385,6 +399,63 @@ export function App() {
     lastAutoEntryIdRef.current = activeEntry.id;
     void loadSelectedEntry(activeEntry, undefined, true);
   }, [activeEntry, loadSelectedEntry]);
+
+  // Query cached entries for activeGroup
+  useEffect(() => {
+    if (!activeGroup?.key || !status?.ready) {
+      setCachedEntryIds(new Set());
+      return;
+    }
+    let alive = true;
+    void backend
+      .getGroupCacheStatus(activeGroup.key)
+      .then((res) => {
+        if (alive) setCachedEntryIds(new Set(res.cachedEntryIds));
+      })
+      .catch(() => {
+        // Keep functional if connected to an older backend without cache-status route
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activeGroup?.key, status?.ready, status?.dataVersion]);
+
+  // Poll active group prefetch job
+  useEffect(() => {
+    if (!prefetchJob || prefetchJob.status !== 'running') return;
+    let alive = true;
+    const poll = async () => {
+      try {
+        const next = await backend.getPrepareGroupStatus(prefetchJob.jobId);
+        if (!alive) return;
+        setPrefetchJob(next);
+        if (next.groupKey === activeGroup?.key) {
+          setCachedEntryIds(new Set(next.cachedEntryIds));
+        }
+        if (next.status !== 'running') {
+          if (next.status === 'done') {
+            const firstErr = next.errors?.[0];
+            setStatusTip(
+              next.failed > 0
+                ? `本组资源下载完成（${next.completed}/${next.total} 条可用，${next.failed} 条失败${firstErr ? `：${firstErr}` : ''}）`
+                : `本组全部 ${next.total} 条资源已就绪，切换角色无需等待`,
+            );
+          } else if (next.status === 'cancelled') {
+            setStatusTip(`已取消本组资源下载（已缓存 ${next.completed}/${next.total} 条）`);
+          } else if (next.status === 'error') {
+            setStatusTip(next.errors[0] || '本组资源下载失败');
+          }
+        }
+      } catch {
+        if (alive) setPrefetchJob(null);
+      }
+    };
+    const timer = setInterval(() => void poll(), 350);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [prefetchJob?.jobId, prefetchJob?.status, activeGroup?.key]);
 
   // Preview animation loop
   useEffect(() => {
@@ -469,7 +540,7 @@ export function App() {
     else positionAudio(currentTime, true);
   };
 
-  const handleSync = async (modeToUse: DataSourceMode, refresh = false) => {
+  const handleSync = async (modeToUse: DataSourceMode, refresh = false, useCache = false) => {
     setSyncing(true);
     checkRevision.current++;
     const checkOnly = status?.needsResourceSync !== undefined && !refresh && status?.ready && modeToUse === sourceMode && !newVoices &&
@@ -487,16 +558,23 @@ export function App() {
       }
       return;
     }
-    setStatusTip(modeToUse === 'local' ? '正在读取本地数据快照...' : '正在同步日服最新数据...');
+    setPrefetchJob(null);
+    setStatusTip(
+      modeToUse === 'local'
+        ? '正在读取本地数据快照...'
+        : useCache
+          ? '正在切换至日服公开数据...'
+          : '正在同步日服公开数据（首次需下载资源索引，请稍候）...',
+    );
     try {
-      const res = await backend.sync(modeToUse, config.localServerDir);
+      const res = await backend.sync(modeToUse, config.localServerDir, useCache);
       setSourceMode(res.status.mode);
       setNewVoices(0);
       setCatalog(res);
       setStatus(res.status);
       setStatusTip(`同步完成 · 数据版本 ${res.status.dataVersion}`);
-      const list = tab === 'birthday' ? res.birthdayGroups : res.otherGroups;
-      const first = list[0] || res.birthdayGroups[0] || res.otherGroups[0];
+      const list = (tab === 'birthday' ? res.birthdayGroups : res.otherGroups) ?? [];
+      const first = list[0] || res.birthdayGroups?.[0] || res.otherGroups?.[0];
       if (first) {
         setSelectedGroupKey(first.key);
         if (first.entries[0]) {
@@ -508,6 +586,35 @@ export function App() {
       setStatusTip(err instanceof Error ? err.message : String(err));
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const handleStartPrefetchGroup = async () => {
+    if (!activeGroup || syncing || exportBusy) return;
+    try {
+      const job = await backend.startPrepareGroup(activeGroup.key);
+      setPrefetchJob(job);
+      if (job.groupKey === activeGroup.key) {
+        setCachedEntryIds(new Set(job.cachedEntryIds));
+      }
+      if (job.status === 'done') {
+        setStatusTip(`本组全部 ${job.total} 条资源已就绪，切换角色无需等待`);
+      } else {
+        setStatusTip(`正在下载「${activeGroup.title}」全部资源...`);
+      }
+    } catch (err) {
+      setStatusTip(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCancelPrefetchGroup = async () => {
+    if (!prefetchJob) return;
+    try {
+      await backend.cancelPrepareGroup(prefetchJob.jobId);
+      setPrefetchJob((prev) => (prev ? { ...prev, status: 'cancelled', stage: 'cancelled' } : null));
+      setStatusTip('已取消本组资源下载');
+    } catch {
+      // ignore
     }
   };
 
@@ -788,7 +895,7 @@ export function App() {
             <button
               type="button"
               disabled={syncing || exportBusy}
-              onClick={() => void handleSync('public', status?.needsResourceSync)}
+              onClick={() => void handleSync('public', Boolean(status?.needsResourceSync), !status?.needsResourceSync && sourceMode !== 'public')}
               className="rounded-md px-2.5 py-1 font-medium transition-colors"
               style={
                 sourceMode === 'public'
@@ -874,7 +981,7 @@ export function App() {
                     : { color: 'var(--sv-subtext)' }
                 }
               >
-                生日 / 纪念日 ({catalog?.birthdayGroups.length ?? 0})
+                生日 / 纪念日 ({catalog?.birthdayGroups?.length ?? 0})
               </button>
               <button
                 type="button"
@@ -886,7 +993,7 @@ export function App() {
                     : { color: 'var(--sv-subtext)' }
                 }
               >
-                日常 / 季节 ({catalog?.otherGroups.length ?? 0})
+                日常 / 季节 ({catalog?.otherGroups?.length ?? 0})
               </button>
             </div>
 
@@ -936,35 +1043,120 @@ export function App() {
             </div>
 
             {/* Entries in Active Group */}
-            <div className="thin-scroll overflow-y-auto p-2 space-y-1">
-              {activeGroup?.entries.map((e, idx) => {
-                const active = activeEntry?.id === e.id;
-                return (
-                  <button
-                    key={e.id}
-                    type="button"
-                    onClick={() => setSelectedEntryId(e.id)}
-                    className="w-full rounded-lg border px-2.5 py-2 text-left transition-colors"
-                    style={{
-                      borderColor: active ? 'var(--sv-accent)' : 'var(--sv-border)',
-                      backgroundColor: active ? 'var(--sv-card-muted)' : 'transparent',
-                    }}
-                  >
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="flex items-center gap-1.5 font-semibold truncate">
-                        <span
-                          className="inline-block h-2 w-2 shrink-0 rounded-full"
-                          style={{ backgroundColor: e.accentColor }}
-                        />
-                        {idx + 1}. {e.speakerLabel}
-                      </span>
-                    </div>
-                    <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed" style={{ color: 'var(--sv-subtext)' }}>
-                      {e.serif}
-                    </p>
-                  </button>
+            <div className="flex min-h-0 flex-col">
+              {activeGroup && (() => {
+                const totalCount = activeGroup.entries.length;
+                const cachedCount = activeGroup.entries.reduce(
+                  (acc, e) => acc + (cachedEntryIds.has(e.id) ? 1 : 0),
+                  0,
                 );
-              })}
+                const allCached = totalCount > 0 && cachedCount >= totalCount;
+                const isGroupDownloading =
+                  prefetchJob?.status === 'running' && prefetchJob.groupKey === activeGroup.key;
+                const progressPct =
+                  isGroupDownloading && prefetchJob
+                    ? prefetchJob.stage === 'downloading' && prefetchJob.bundlesTotal > 0
+                      ? Math.round((prefetchJob.bundlesDone / prefetchJob.bundlesTotal) * 100)
+                      : prefetchJob.total > 0
+                        ? Math.round((prefetchJob.completed / prefetchJob.total) * 100)
+                        : 0
+                    : 0;
+                return (
+                  <div
+                    className="shrink-0 space-y-1.5 border-b px-2.5 py-2"
+                    style={{ borderColor: 'var(--sv-border)', backgroundColor: 'var(--sv-card)' }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      {allCached ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                          本组已全部缓存 ({totalCount} 条)
+                        </span>
+                      ) : (
+                        <span className="text-[11px]" style={{ color: 'var(--sv-subtext)' }}>
+                          已缓存 {cachedCount}/{totalCount} 条
+                        </span>
+                      )}
+                      {isGroupDownloading ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleCancelPrefetchGroup()}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-md bg-red-500 px-2 py-1 text-[11px] font-medium text-white hover:bg-red-600"
+                        >
+                          <Square className="h-2.5 w-2.5" />
+                          取消下载
+                        </button>
+                      ) : !allCached && totalCount > 0 ? (
+                        <button
+                          type="button"
+                          disabled={syncing || exportBusy}
+                          onClick={() => void handleStartPrefetchGroup()}
+                          title="一次性下载并解包当前分组下全部条目的模型、动作与语音，切换角色无需等待"
+                          className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-white disabled:opacity-40"
+                          style={{ backgroundColor: 'var(--sv-accent)' }}
+                        >
+                          <Download className="h-3 w-3" />
+                          下载本组全部资源
+                        </button>
+                      ) : null}
+                    </div>
+                    {isGroupDownloading && prefetchJob && (
+                      <div className="space-y-1">
+                        <div className="truncate text-[11px]" style={{ color: 'var(--sv-subtext)' }}>
+                          {prefetchJob.stage === 'downloading' && prefetchJob.bundlesTotal > 0
+                            ? `正在下载资源包 ${prefetchJob.bundlesDone}/${prefetchJob.bundlesTotal}…`
+                            : `正在解包 ${prefetchJob.completed}/${prefetchJob.total}${prefetchJob.currentLabel ? ` · ${prefetchJob.currentLabel}` : ''}…`}
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-500/20">
+                          <div
+                            className="h-full transition-[width] duration-150"
+                            style={{ width: `${progressPct}%`, backgroundColor: 'var(--sv-accent)' }}
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+              <div className="thin-scroll min-h-0 flex-1 overflow-y-auto p-2 space-y-1">
+                {activeGroup?.entries.map((e, idx) => {
+                  const active = activeEntry?.id === e.id;
+                  const cached = cachedEntryIds.has(e.id);
+                  return (
+                    <button
+                      key={e.id}
+                      type="button"
+                      onClick={() => setSelectedEntryId(e.id)}
+                      className="w-full rounded-lg border px-2.5 py-2 text-left transition-colors"
+                      style={{
+                        borderColor: active ? 'var(--sv-accent)' : 'var(--sv-border)',
+                        backgroundColor: active ? 'var(--sv-card-muted)' : 'transparent',
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="flex items-center gap-1.5 font-semibold truncate">
+                          <span
+                            className="inline-block h-2 w-2 shrink-0 rounded-full"
+                            style={{ backgroundColor: e.accentColor }}
+                          />
+                          {idx + 1}. {e.speakerLabel}
+                        </span>
+                        {cached && (
+                          <span
+                            className="shrink-0 text-emerald-600 dark:text-emerald-400"
+                            title="模型与语音已缓存，点击可立即切换"
+                          >
+                            <Check className="h-3.5 w-3.5" />
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed" style={{ color: 'var(--sv-subtext)' }}>
+                        {e.serif}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
         </aside>
@@ -1149,7 +1341,9 @@ export function App() {
                   style={{ backgroundColor: 'var(--sv-card-muted)', borderColor: 'var(--sv-border)' }}
                 >
                   {activeEntry && (
-                    <option value={activeEntry.modelBundleName}>默认官方服装</option>
+                    <option value={activeEntry.modelBundleName}>
+                      {activeEntry.unitLabel ? `默认官方服装（${activeEntry.unitLabel}）` : '默认官方服装'}
+                    </option>
                   )}
                   {characterCostumes
                     .filter((c) => c.bundleName !== activeEntry?.modelBundleName)
