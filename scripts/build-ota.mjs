@@ -85,12 +85,18 @@ if (fs.existsSync(winReleaseDir)) {
   }
 }
 
+function toBeijingIso(d = new Date()) {
+  const bjt = new Date(d.getTime() + 8 * 3600 * 1000);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${bjt.getUTCFullYear()}-${pad(bjt.getUTCMonth() + 1)}-${pad(bjt.getUTCDate())}T${pad(bjt.getUTCHours())}:${pad(bjt.getUTCMinutes())}:${pad(bjt.getUTCSeconds())}+08:00`;
+}
+
 const manifest = {
   webVersion: version,
   webBundleUrl: `./${bundleName}`,
   webSha256,
   webSize: zipBuffer.length,
-  releasedAt: new Date().toISOString(),
+  releasedAt: toBeijingIso(),
   changelog: customChangelog ?? [
     `Allegro Voice ${version}：采用轻量 WebGL 与官方 Live2D 内核构建，画面还原游戏原版档案与主界面风格`,
     '支持单遍 60fps 极速离线导出 MP4 与透明背景 WebM / MOV 视频，并支持整组批量导出与台词文本生成',
