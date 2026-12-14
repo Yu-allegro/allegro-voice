@@ -1,10 +1,5 @@
 /**
- * Pixel-accurate speech bubble layout & renderer matching PJSK UIPartsLive2DTalkWindow.prefab:
- * - Logical canvas: 1920x1080
- * - Bubble: 592x192 centered horizontally, bottom = 61px
- * - 9-slice sprite: bg_base_r30_wh.png (border 34px), tinted rgba(68, 68, 102, 0.80)
- * - Tail sprite: balloon_talk_direction_wh.png (60x28) at centerX - 160, overlapping top by 1px
- * - Font: FOT-RodinNTLGPro-DB, white #FFFFFF, inset L/R=54, T=40, B=24, base 32px auto-shrinking down to 18px
+ * Pixel-accurate speech bubble layout & renderer matching PJSK UIPartsLive2DTalkWindow.prefab.
  */
 
 export const BUBBLE_WIDTH = 592;
@@ -29,6 +24,26 @@ export interface WrappedTextResult {
   fontSize: number;
   lineHeight: number;
   lines: string[];
+}
+
+export interface BubbleSprites {
+  bubbleImg: HTMLImageElement | null;
+  tailImg: HTMLImageElement | null;
+}
+
+let sharedMask: HTMLCanvasElement | null = null;
+let sharedMaskCtx: CanvasRenderingContext2D | null = null;
+
+function getMaskBuffer(width: number, height: number): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D | null } {
+  if (!sharedMask) {
+    sharedMask = document.createElement('canvas');
+    sharedMaskCtx = sharedMask.getContext('2d');
+  }
+  if (sharedMask.width !== width || sharedMask.height !== height) {
+    sharedMask.width = width;
+    sharedMask.height = height;
+  }
+  return { canvas: sharedMask, ctx: sharedMaskCtx };
 }
 
 export function wrapTextLines(
@@ -97,21 +112,17 @@ function drawNineSlice(
   const ty = [dy, dy + b, dy + dh - b, dy + dh];
 
   for (let row = 0; row < 3; row++) {
+    const sH = sy[row + 1] - sy[row];
+    const dH = ty[row + 1] - ty[row];
+    if (sH <= 0 || dH <= 0) continue;
     for (let col = 0; col < 3; col++) {
       const sW = sx[col + 1] - sx[col];
-      const sH = sy[row + 1] - sy[row];
       const dW = tx[col + 1] - tx[col];
-      const dH = ty[row + 1] - ty[row];
-      if (sW > 0 && sH > 0 && dW > 0 && dH > 0) {
+      if (sW > 0 && dW > 0) {
         ctx.drawImage(img, sx[col], sy[row], sW, sH, tx[col], ty[row], dW, dH);
       }
     }
   }
-}
-
-export interface BubbleSprites {
-  bubbleImg: HTMLImageElement | null;
-  tailImg: HTMLImageElement | null;
 }
 
 export async function loadBubbleSprites(): Promise<BubbleSprites> {
@@ -122,7 +133,6 @@ export async function loadBubbleSprites(): Promise<BubbleSprites> {
       img.onerror = () => resolve(null);
       img.src = src;
     });
-
   const [bubbleImg, tailImg] = await Promise.all([
     loadImg('./game-ui/bg_base_r30_wh.png'),
     loadImg('./game-ui/balloon_talk_direction_wh.png'),
@@ -135,7 +145,6 @@ export function renderBubbleCanvas(
   text: string,
   sprites: BubbleSprites,
 ): void {
-  // Offscreen dimensions sized tightly around bubble + tail
   const width = BUBBLE_WIDTH + 16;
   const height = BUBBLE_HEIGHT + TAIL_HEIGHT + 16;
   if (canvas.width !== width || canvas.height !== height) {
@@ -149,12 +158,10 @@ export function renderBubbleCanvas(
   const bx = 8;
   const by = TAIL_HEIGHT + 8;
 
-  // Draw tinted white sprites via temporary buffer so alpha never double-blends
-  const mask = document.createElement('canvas');
-  mask.width = width;
-  mask.height = height;
-  const mctx = mask.getContext('2d');
+  const { canvas: mask, ctx: mctx } = getMaskBuffer(width, height);
   if (mctx) {
+    mctx.globalCompositeOperation = 'source-over';
+    mctx.clearRect(0, 0, width, height);
     if (sprites.bubbleImg) {
       drawNineSlice(mctx, sprites.bubbleImg, bx, by, BUBBLE_WIDTH, BUBBLE_HEIGHT, BUBBLE_SLICE_BORDER);
     } else {
@@ -183,18 +190,23 @@ export function renderBubbleCanvas(
     ctx.drawImage(mask, 0, 0);
   }
 
-  // Render crisp dialogue text
   const content = (text || '').trim();
   if (!content) return;
 
   const boxW = BUBBLE_WIDTH - TEXT_PAD_LEFT - TEXT_PAD_RIGHT;
   const boxH = BUBBLE_HEIGHT - TEXT_PAD_TOP - TEXT_PAD_BOTTOM;
+  let lastFontSize = -1;
   const fitted = fitBubbleText(content, boxW, boxH, (fontSize, s) => {
-    ctx.font = `${fontSize}px ${FONT_FAMILY}`;
+    if (fontSize !== lastFontSize) {
+      lastFontSize = fontSize;
+      ctx.font = `${fontSize}px ${FONT_FAMILY}`;
+    }
     return ctx.measureText(s).width;
   });
 
-  ctx.font = `${fitted.fontSize}px ${FONT_FAMILY}`;
+  if (fitted.fontSize !== lastFontSize) {
+    ctx.font = `${fitted.fontSize}px ${FONT_FAMILY}`;
+  }
   ctx.fillStyle = '#FFFFFF';
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'left';
@@ -202,7 +214,6 @@ export function renderBubbleCanvas(
   const totalTextH = fitted.lines.length * fitted.lineHeight;
   const startY = by + TEXT_PAD_TOP + (boxH - totalTextH) / 2 + fitted.lineHeight / 2;
   const startX = bx + TEXT_PAD_LEFT;
-
   for (let i = 0; i < fitted.lines.length; i++) {
     ctx.fillText(fitted.lines[i], startX, startY + i * fitted.lineHeight);
   }

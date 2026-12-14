@@ -3,9 +3,12 @@ export async function canvasCodec(width: number, height: number, fps: number) {
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') return;
   const config: VideoEncoderConfig = {
     codec: width * height > 1920 * 1080 ? 'avc1.640034' : 'avc1.64002a',
-    width, height, framerate: fps,
+    width,
+    height,
+    framerate: fps,
     bitrate: Math.round(Math.min(80_000_000, width * height * fps * 0.22)),
-    hardwareAcceleration: 'prefer-hardware', latencyMode: 'realtime',
+    hardwareAcceleration: 'prefer-hardware',
+    latencyMode: 'realtime',
     avc: { format: 'annexb' },
   };
   try {
@@ -14,16 +17,20 @@ export async function canvasCodec(width: number, height: number, fps: number) {
 }
 
 export async function encodeCanvas(
-  canvas: HTMLCanvasElement, config: VideoEncoderConfig, totalFrames: number,
-  render: (frame: number) => void, cancelled: () => boolean,
+  canvas: HTMLCanvasElement,
+  config: VideoEncoderConfig,
+  totalFrames: number,
+  render: (frame: number) => void,
+  cancelled: () => boolean,
   send: (bytes: Uint8Array, frames: number) => Promise<void>,
   progress: (frame: number, total: number) => void,
 ) {
   const chunks: EncodedVideoChunk[] = [];
   let failure: DOMException | undefined;
-  const encoder = new VideoEncoder({ output: chunk => chunks.push(chunk), error: e => { failure = e; } });
+  const encoder = new VideoEncoder({ output: (chunk) => chunks.push(chunk), error: (e) => { failure = e; } });
   const fps = config.framerate!;
-  const time = (frame: number) => Math.round(frame * 1e6 / fps);
+  const time = (frame: number) => Math.round((frame * 1e6) / fps);
+
   try {
     encoder.configure(config);
     let sent = 0;
@@ -31,18 +38,28 @@ export async function encodeCanvas(
       if (cancelled()) return;
       render(f);
       const frame = new VideoFrame(canvas, { timestamp: time(f), duration: time(f + 1) - time(f), alpha: 'discard' });
-      try { encoder.encode(frame, { keyFrame: f % (2 * fps) === 0 }); }
-      finally { frame.close(); }
+      try {
+        encoder.encode(frame, { keyFrame: f % (2 * fps) === 0 });
+      } finally {
+        frame.close();
+      }
       if ((f + 1) % 12 !== 0 && f + 1 !== totalFrames) continue;
       await encoder.flush();
       if (failure) throw failure;
       // Realtime drivers may drop frames under load. Never mux a shortened clip.
-      if (chunks.length !== f + 1 - sent || chunks.some((c, i) => c.timestamp !== time(sent + i))) {
-        throw new Error('显卡未返回全部画面');
+      let totalBytes = 0;
+      const expected = f + 1 - sent;
+      if (chunks.length !== expected) throw new Error('显卡未返回全部画面');
+      for (let i = 0; i < chunks.length; i++) {
+        if (chunks[i].timestamp !== time(sent + i)) throw new Error('显卡未返回全部画面');
+        totalBytes += chunks[i].byteLength;
       }
-      const bytes = new Uint8Array(chunks.reduce((n, c) => n + c.byteLength, 0));
+      const bytes = new Uint8Array(totalBytes);
       let offset = 0;
-      for (const c of chunks) { c.copyTo(bytes.subarray(offset)); offset += c.byteLength; }
+      for (let i = 0; i < chunks.length; i++) {
+        chunks[i].copyTo(bytes.subarray(offset));
+        offset += chunks[i].byteLength;
+      }
       if (cancelled()) return;
       await send(bytes, chunks.length);
       chunks.length = 0;

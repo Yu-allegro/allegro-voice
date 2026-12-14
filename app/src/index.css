@@ -91,3 +91,12 @@ body,
 
 .voice-timeline:focus-visible { outline: 2px solid white; outline-offset: 2px; }
 .voice-timeline:disabled { opacity: 0.5; cursor: default; }
+
+.sv-card { background-color: var(--sv-card); border-color: var(--sv-border); }
+.sv-muted { background-color: var(--sv-card-muted); border-color: var(--sv-border); }
+.sv-border { border-color: var(--sv-border); }
+.sv-sub { color: var(--sv-subtext); }
+.sv-input { background-color: var(--sv-card-muted); border-color: var(--sv-border); }
+.sv-btn { border-color: var(--sv-border); }
+.sv-btn:hover { background-color: rgba(100, 116, 139, 0.1); }
+.sv-accent { background-color: var(--sv-accent); color: #fff; }

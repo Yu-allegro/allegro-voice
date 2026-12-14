@@ -1,16 +1,9 @@
 export type DataSourceMode = 'public' | 'local';
-
 export type BackgroundPreset = 'archive' | 'home' | 'transparent' | 'green' | 'blue' | 'custom';
-
 export type ExportFormat = 'mp4' | 'webm_alpha' | 'mov_alpha';
-
 export type ExportResolution = '1080p' | '1440p' | '4k' | 'portrait' | 'birthday';
 
-export interface BackendConnection {
-  baseUrl: string;
-  token: string;
-  pid: number;
-}
+export interface BackendConnection { baseUrl: string; token: string; pid: number; }
 
 export interface AppInfo {
   platform: 'electron';
@@ -80,13 +73,7 @@ export interface VoiceGroup {
   entries: VoiceEntry[];
 }
 
-export interface CostumeItem {
-  id: number;
-  bundleName: string;
-  assetName: string;
-  label: string;
-  unit: string;
-}
+export interface CostumeItem { id: number; bundleName: string; assetName: string; label: string; unit: string; }
 
 export interface CatalogData {
   status: SourceStatus;
@@ -95,11 +82,7 @@ export interface CatalogData {
   costumesByChar: Record<string, CostumeItem[]>;
 }
 
-export interface LipSyncData {
-  fps: number;
-  durationSec: number;
-  rms: number[];
-}
+export interface LipSyncData { fps: number; durationSec: number; rms: number[]; }
 
 export interface GroupCacheStatus {
   groupKey: string;
@@ -142,14 +125,7 @@ export interface UpdateManifest {
   webSize?: number;
   releasedAt?: string;
   changelog?: string[];
-  shells?: {
-    win?: {
-      version: string;
-      url: string;
-      sha256?: string;
-      size?: number;
-    };
-  };
+  shells?: { win?: { version: string; url: string; sha256?: string; size?: number } };
 }
 
 export interface UpdateCheckResult {
