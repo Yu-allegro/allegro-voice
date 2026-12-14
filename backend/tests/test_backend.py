@@ -580,6 +580,115 @@ class GroupPrefetchTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_prepare_entry_cache_first_clip_fallback_and_ready_persistence(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = self._seed_master_state(root)
+            e1 = state.entries_by_id[7441]
+            paths = state.entry_paths(e1)
+            m_dir = paths["m_dir"]
+            m_dir.mkdir(parents=True, exist_ok=True)
+            (m_dir / "model.model3.json").write_text("{}", encoding="utf-8")
+            (m_dir / "targets.json").write_text(json.dumps({"parameters": ["ParamAngleX"], "parts": ["PartBody"]}), encoding="utf-8")
+            paths["wav_path"].parent.mkdir(parents=True, exist_ok=True)
+            paths["wav_path"].write_bytes(make_sine_wav())
+            paths["lip_path"].write_text(json.dumps({"fps": 60, "durationSec": 0.5, "rms": [0.2]}), encoding="utf-8")
+            bg_hash = hashlib.sha1(b"area/common_bg").hexdigest()[:10]
+            bg_file = state.unpacked_dir / "backgrounds" / f"common_bg_{bg_hash}.png"
+            bg_file.parent.mkdir(parents=True, exist_ok=True)
+            bg_file.write_bytes(b"PNG" + b"\x00" * 128)
+
+            # Place clips ONLY under the fallback motion bundle (2nd candidate), with no .ready file.
+            fallback_bundle = "live2d/motion/01ichika_motion_base"
+            self.assertIn(fallback_bundle, e1["motionBundleFallbacks"])
+            fb_mo_hash = hashlib.sha1(f"{fallback_bundle}|{paths['m_hash']}".encode()).hexdigest()[:12]
+            fb_mo_dir = state.unpacked_dir / "motions" / fb_mo_hash
+            fb_mo_dir.mkdir(parents=True, exist_ok=True)
+            (fb_mo_dir / f"body_{e1['motion'].lower()}.motion3.json").write_text('{"Meta":{"CurveCount":1},"Curves":[]}', encoding="utf-8")
+            (fb_mo_dir / f"face_{e1['expression'].lower()}.motion3.json").write_text('{"Meta":{"CurveCount":1},"Curves":[]}', encoding="utf-8")
+
+            with patch.object(state.sources, "get_bundle_bytes", side_effect=AssertionError("should not fetch")), \
+                 patch("sekai_voice_backend.unpack_motion_clip", side_effect=AssertionError("should not unpack")):
+                res = state.prepare_entry(7441)
+                self.assertIn(f"motions/{fb_mo_hash}/body_{e1['motion'].lower()}.motion3.json", res["motionUrl"])
+                self.assertIn(f"motions/{fb_mo_hash}/face_{e1['expression'].lower()}.motion3.json", res["expressionUrl"])
+
+        # Case 2: missing clips fall back to idle on 2nd candidate, persist in .ready across restarts, and invalidate cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = self._seed_master_state(root)
+            e1 = state.entries_by_id[7441]
+            paths = state.entry_paths(e1)
+            m_dir = paths["m_dir"]
+            m_dir.mkdir(parents=True, exist_ok=True)
+            (m_dir / "model.model3.json").write_text("{}", encoding="utf-8")
+            (m_dir / "targets.json").write_text(json.dumps({"parameters": ["ParamAngleX"], "parts": ["PartBody"]}), encoding="utf-8")
+            paths["wav_path"].parent.mkdir(parents=True, exist_ok=True)
+            paths["wav_path"].write_bytes(make_sine_wav())
+            paths["lip_path"].write_text(json.dumps({"fps": 60, "durationSec": 0.5, "rms": [0.2]}), encoding="utf-8")
+            bg_hash = hashlib.sha1(b"area/common_bg").hexdigest()[:10]
+            bg_file = state.unpacked_dir / "backgrounds" / f"common_bg_{bg_hash}.png"
+            bg_file.parent.mkdir(parents=True, exist_ok=True)
+            bg_file.write_bytes(b"PNG" + b"\x00" * 128)
+
+            fallback_bundle = "live2d/motion/01ichika_motion_base"
+            fb_mo_hash = hashlib.sha1(f"{fallback_bundle}|{paths['m_hash']}".encode()).hexdigest()[:12]
+            idle_file = state.unpacked_dir / "motions" / fb_mo_hash / "body__fallback_idle.motion3.json"
+
+            def fake_fallback(_raw, bname, _targets, out_path: Path):
+                if bname != fallback_bundle:
+                    return None
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text('{"Meta":{"CurveCount":1},"Curves":[]}', encoding="utf-8")
+                return out_path
+
+            with patch.object(state.sources, "get_bundle_bytes", return_value=b"bundle") as mock_get, \
+                 patch("sekai_voice_backend.unpack_motion_clip", return_value=None) as mock_clip, \
+                 patch("sekai_voice_backend.unpack_fallback_idle_clip", side_effect=fake_fallback) as mock_fb:
+                res1 = state.prepare_entry(7441)
+                self.assertGreater(mock_get.call_count, 0)
+                self.assertGreater(mock_clip.call_count, 0)
+                self.assertEqual(mock_fb.call_count, 2)
+
+            self.assertIn(f"motions/{fb_mo_hash}/body__fallback_idle.motion3.json", res1["motionUrl"])
+            self.assertIsNone(res1["expressionUrl"])
+            ready_meta = json.loads(paths["ready_path"].read_text(encoding="utf-8"))
+            self.assertEqual(ready_meta["v"], 1)
+            self.assertIsNone(ready_meta["exprRel"])
+            self.assertEqual(ready_meta["motionRel"], f"motions/{fb_mo_hash}/body__fallback_idle.motion3.json")
+
+            # In-memory cache hit
+            with patch.object(state.sources, "get_bundle_bytes", side_effect=AssertionError("should not fetch")), \
+                 patch("sekai_voice_backend.unpack_motion_clip", side_effect=AssertionError("should not unpack clip")), \
+                 patch("sekai_voice_backend.unpack_fallback_idle_clip", side_effect=AssertionError("should not unpack idle")):
+                res2 = state.prepare_entry(7441)
+            self.assertEqual(res2["motionUrl"], res1["motionUrl"])
+            self.assertIsNone(res2["expressionUrl"])
+
+            # Fresh VoiceAppState (cold memory, warm .ready JSON)
+            state2 = self._seed_master_state(root)
+            with patch.object(state2.sources, "get_bundle_bytes", side_effect=AssertionError("should not fetch")), \
+                 patch("sekai_voice_backend.unpack_motion_clip", side_effect=AssertionError("should not unpack clip")), \
+                 patch("sekai_voice_backend.unpack_fallback_idle_clip", side_effect=AssertionError("should not unpack idle")):
+                res3 = state2.prepare_entry(7441)
+            self.assertEqual(res3["motionUrl"], res1["motionUrl"])
+            self.assertIsNone(res3["expressionUrl"])
+
+            # Deleting cached fallback motion invalidates cache
+            idle_file.unlink()
+            with patch.object(state2.sources, "get_bundle_bytes", side_effect=RuntimeError("cache invalidated")) as mock_get2, \
+                 patch("sekai_voice_backend.unpack_motion_clip", return_value=None):
+                with self.assertRaises(RuntimeError):
+                    state2.prepare_entry(7441)
+                self.assertGreater(mock_get2.call_count, 0)
+
+            # rebuild_catalog clears in-memory cache
+            self.assertGreater(len(state._prepared_cache), 0)
+            state.rebuild_catalog()
+            self.assertEqual(state._prepared_cache, {})
+
 
 if __name__ == "__main__":
     unittest.main()

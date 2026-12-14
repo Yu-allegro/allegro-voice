@@ -59,11 +59,12 @@ class VoiceAppState:
         self.catalog_cache: dict[str, Any] = {"birthdayGroups": [], "otherGroups": [], "costumesByChar": {}}
         self.entries_by_id: dict[int, dict[str, Any]] = {}
         self.groups_by_key: dict[str, dict[str, Any]] = {}
-        self.lock, self._prefetch_lock = threading.Lock(), threading.Lock()
+        self.lock, self._prefetch_lock, self._prepared_lock = threading.Lock(), threading.Lock(), threading.Lock()
         self._prefetch_jobs: dict[str, dict[str, Any]] = {}
         self._model_path_cache: dict[str, tuple[str, str, Path]] = {}
         self._mo_hash_cache: dict[tuple[str, str], str] = {}
         self._entry_keys_cache: dict[int, tuple[str, str, str]] = {}
+        self._prepared_cache: dict[tuple[int, str, str], dict[str, Any]] = {}
         if self.sources.load_cached():
             self.rebuild_catalog()
 
@@ -81,6 +82,8 @@ class VoiceAppState:
         self.entries_by_id = {int(e["id"]): e for g in all_groups for e in g["entries"]}
         self.groups_by_key = {g["key"]: g for g in all_groups}
         self._entry_keys_cache.clear()
+        with self._prepared_lock:
+            self._prepared_cache.clear()
         return cat
 
     def _safe_asset_path(self, rel: str) -> Path | None:
@@ -215,6 +218,51 @@ class VoiceAppState:
         cached_ids = self._batch_cached_entry_ids(entries)
         return {"groupKey": group_key, "total": len(entries), "cachedCount": len(cached_ids), "cachedEntryIds": cached_ids}
 
+    def _build_prepared_response(
+        self,
+        entry: dict[str, Any],
+        mb: str,
+        m_rel: str,
+        motion_rel: str | None,
+        expr_rel: str | None,
+        wav_rel: str,
+        wav_path: Path,
+        lip_sync: Any,
+        bg_rel: str | None,
+    ) -> dict[str, Any]:
+        return {
+            "entry": entry,
+            "modelBundle": mb,
+            "modelUrl": f"/api/assets/{m_rel}/model.model3.json?token={self.token}",
+            "motionUrl": f"/api/assets/{motion_rel}?token={self.token}" if motion_rel else None,
+            "expressionUrl": f"/api/assets/{expr_rel}?token={self.token}" if expr_rel else None,
+            "voiceUrl": f"/api/assets/{wav_rel}?token={self.token}",
+            "voicePath": str(wav_path),
+            "lipSync": lip_sync,
+            "bgUrl": f"/api/assets/{bg_rel}?token={self.token}" if bg_rel else None,
+        }
+
+    def _prepared_assets_valid(
+        self,
+        paths: dict[str, Any],
+        motion_rel: Any,
+        expr_rel: Any,
+        bg_rel: Any,
+        bg_bundle: str | None,
+        sources: SourceManager,
+    ) -> bool:
+        if not ((paths["m_dir"] / "model.model3.json").is_file() and paths["wav_path"].is_file() and paths["lip_path"].is_file()):
+            return False
+        for rel in (motion_rel, expr_rel, bg_rel):
+            if rel is not None:
+                if not isinstance(rel, str) or not (p := self._safe_asset_path(rel)) or not p.is_file():
+                    return False
+        if bg_rel is None:
+            cands = [bg_bundle] if bg_bundle else DEFAULT_BG_CANDIDATES
+            if any(sources.bundle_exists(c) for c in cands if c):
+                return False
+        return True
+
     def prepare_entry(self, entry_id: int, costume_bundle: str | None = None, bg_bundle: str | None = None) -> dict[str, Any]:
         with self.lock:
             entry, sources = self.entries_by_id.get(entry_id), self.sources
@@ -223,10 +271,56 @@ class VoiceAppState:
 
         paths = self.entry_paths(entry, costume_bundle=costume_bundle)
         mb, vb, m_hash, m_rel, m_dir = paths["model_bundle"], paths["voice_bundle"], paths["m_hash"], paths["m_rel"], paths["m_dir"]
+        cache_key = (entry_id, mb, bg_bundle or "")
+
+        with self._prepared_lock:
+            cached = self._prepared_cache.get(cache_key)
+        if cached and self._prepared_assets_valid(paths, cached["motion_rel"], cached["expr_rel"], cached["bg_rel"], bg_bundle, sources):
+            return dict(cached["response"], entry=entry)
+
+        if bg_bundle is None and paths["ready_path"].is_file():
+            try:
+                meta = json.loads(paths["ready_path"].read_text(encoding="utf-8"))
+            except Exception:
+                meta = None
+            if (
+                isinstance(meta, dict)
+                and meta.get("v") == 1
+                and meta.get("motion") == (entry.get("motion") or "")
+                and meta.get("expression") == (entry.get("expression") or "")
+                and meta.get("voiceBundle") == vb
+                and meta.get("cue") == paths["cue"]
+                and self._prepared_assets_valid(paths, meta.get("motionRel"), meta.get("exprRel"), meta.get("bgRel"), None, sources)
+            ):
+                try:
+                    lip_sync = json.loads(paths["lip_path"].read_text(encoding="utf-8"))
+                    response = self._build_prepared_response(
+                        entry, mb, m_rel, meta.get("motionRel"), meta.get("exprRel"),
+                        paths["wav_rel"], paths["wav_path"], lip_sync, meta.get("bgRel"),
+                    )
+                    with self._prepared_lock:
+                        self._prepared_cache[cache_key] = {
+                            "motion_rel": meta.get("motionRel"),
+                            "expr_rel": meta.get("exprRel"),
+                            "bg_rel": meta.get("bgRel"),
+                            "response": response,
+                        }
+                    return dict(response)
+                except Exception:
+                    pass
+
         bytes_cache: dict[str, bytes] = {}
         get_bytes = lambda bn: bytes_cache.setdefault(bn, sources.get_bundle_bytes(bn))
         targets_path = m_dir / "targets.json"
-        targets = json.loads(targets_path.read_text(encoding="utf-8")) if (m_dir / "model.model3.json").is_file() and targets_path.is_file() else unpack_live2d_model(get_bytes(mb), mb, m_dir)["targets"]
+        targets_cache: list[Any] = []
+        if not ((m_dir / "model.model3.json").is_file() and targets_path.is_file()):
+            targets_cache.append(unpack_live2d_model(get_bytes(mb), mb, m_dir)["targets"])
+
+        def get_targets() -> Any:
+            if not targets_cache:
+                targets_cache.append(json.loads(targets_path.read_text(encoding="utf-8")))
+            return targets_cache[0]
+
         mcands = self._motion_candidates_for(entry, sources=sources)
 
         def resolve_clip(clip_name: str, kind: str) -> str | None:
@@ -235,11 +329,12 @@ class VoiceAppState:
             sc = sanitize_filename(clip_name.lower())
             if (self.unpacked_dir / (emb_rel := f"{m_rel}/clips/{sc}.motion3.json")).is_file():
                 return emb_rel
-            for cand in (*mcands, mb):
-                rel = self._clip_rel(cand, m_hash, kind, sc)
-                out = self.unpacked_dir / rel
+            candidates = [(cand, rel, self.unpacked_dir / rel) for cand in (*mcands, mb) for rel in (self._clip_rel(cand, m_hash, kind, sc),)]
+            for _cand, rel, out in candidates:
                 if out.is_file() and out.stat().st_size > 20:
                     return rel
+            targets = get_targets()
+            for cand, rel, out in candidates:
                 try:
                     if unpack_motion_clip(get_bytes(cand), cand, clip_name, targets, out) is not None:
                         return rel
@@ -251,18 +346,24 @@ class VoiceAppState:
         motion_rel = resolve_clip(entry.get("motion") or "", "body")
         expr_rel = resolve_clip(entry.get("expression") or "", "face")
         if motion_rel is None:
-            for cand in mcands:
-                fb_rel = f"motions/{self._mo_hash(cand, m_hash)}/body__fallback_idle.motion3.json"
-                fb_path = self.unpacked_dir / fb_rel
+            fb_candidates = [
+                (cand, fb_rel, self.unpacked_dir / fb_rel)
+                for cand in mcands
+                for fb_rel in (f"motions/{self._mo_hash(cand, m_hash)}/body__fallback_idle.motion3.json",)
+            ]
+            for _cand, fb_rel, fb_path in fb_candidates:
                 if fb_path.is_file() and fb_path.stat().st_size > 20:
                     motion_rel = fb_rel
                     break
-                try:
-                    if unpack_fallback_idle_clip(get_bytes(cand), cand, targets, fb_path) is not None:
-                        motion_rel = fb_rel
-                        break
-                except Exception:
-                    continue
+            if motion_rel is None:
+                targets = get_targets()
+                for cand, fb_rel, fb_path in fb_candidates:
+                    try:
+                        if unpack_fallback_idle_clip(get_bytes(cand), cand, targets, fb_path) is not None:
+                            motion_rel = fb_rel
+                            break
+                    except Exception:
+                        continue
 
         wav_path, lip_path = paths["wav_path"], paths["lip_path"]
         voice_res = (
@@ -286,17 +387,34 @@ class VoiceAppState:
             except Exception:
                 continue
 
-        try:
-            _write_bytes_atomic(paths["ready_path"], b"1")
-        except Exception:
-            pass
-        return {
-            "entry": entry, "modelBundle": mb, "modelUrl": f"/api/assets/{m_rel}/model.model3.json?token={self.token}",
-            "motionUrl": f"/api/assets/{motion_rel}?token={self.token}" if motion_rel else None,
-            "expressionUrl": f"/api/assets/{expr_rel}?token={self.token}" if expr_rel else None,
-            "voiceUrl": f"/api/assets/{paths['wav_rel']}?token={self.token}", "voicePath": voice_res["wav"],
-            "lipSync": voice_res["lipSync"], "bgUrl": f"/api/assets/{bg_rel}?token={self.token}" if bg_rel else None,
-        }
+        if bg_bundle is None:
+            try:
+                ready_meta = {
+                    "v": 1,
+                    "motion": entry.get("motion") or "",
+                    "expression": entry.get("expression") or "",
+                    "voiceBundle": vb,
+                    "cue": paths["cue"],
+                    "motionRel": motion_rel,
+                    "exprRel": expr_rel,
+                    "bgRel": bg_rel,
+                }
+                _write_bytes_atomic(paths["ready_path"], json.dumps(ready_meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            except Exception:
+                pass
+
+        response = self._build_prepared_response(
+            entry, mb, m_rel, motion_rel, expr_rel,
+            paths["wav_rel"], paths["wav_path"], voice_res["lipSync"], bg_rel,
+        )
+        with self._prepared_lock:
+            self._prepared_cache[cache_key] = {
+                "motion_rel": motion_rel,
+                "expr_rel": expr_rel,
+                "bg_rel": bg_rel,
+                "response": response,
+            }
+        return dict(response)
 
     @staticmethod
     def _snapshot_prefetch_job(job: dict[str, Any]) -> dict[str, Any]:

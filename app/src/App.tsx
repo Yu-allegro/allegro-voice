@@ -844,7 +844,7 @@ export function App() {
                             setExp((s) => ({ ...s, progress: 0, msg: `批量导出 ${i + 1}/${total}：${entry.speakerLabel}` }));
                             const itemPrepared = await backend.prepareEntry(entry.id);
                             await engineRef.current?.loadEntry(itemPrepared);
-                            const fname = `${String(i + 1).padStart(2, '0')}_${sanitizeName(entry.characterName)}_${sanitizeName(entry.voice)}.${ext}`;
+                            const fname = `${String(i + 1).padStart(2, '0')}_${sanitizeName(entry.characterName)}.${ext}`;
                             await runSingleExport(itemPrepared, joinPath(groupDir, fname), entry.serif);
                             if (!exportCancelRef.current) done++;
                           }
