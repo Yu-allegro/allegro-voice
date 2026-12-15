@@ -4,6 +4,7 @@ export type ExportFormat = 'mp4' | 'webm_alpha' | 'mov_alpha';
 
 export interface AppInfo {
   platform: 'tauri';
+  softwareRendering: boolean;
   shellVersion: string;
   webVersion: string;
   otaActive: boolean;
@@ -20,8 +21,6 @@ export interface AppConfig {
 export interface SourceStatus {
   mode: DataSourceMode;
   ready: boolean;
-  acceptsEncodedVideo?: boolean;
-  needsResourceSync?: boolean;
   dataVersion: string;
   assetVersion: string;
   appVersion: string;

@@ -1,6 +1,7 @@
 import { encodeCanvas } from './canvasEncoder';
+import { streamFrames } from './rawFrames';
 import * as PIXI from 'pixi.js';
-import { Live2DModel, MotionPriority } from '@sekai-world/pixi-live2d-display-mulmotion/cubism4';
+import { type Cubism4InternalModel, Live2DFactory, Live2DModel, MotionPriority } from '@sekai-world/pixi-live2d-display-mulmotion/cubism4';
 import type { BackgroundPreset, LipSyncData, PreparedEntry } from '../lib/types';
 import { BUBBLE_BOTTOM, BUBBLE_WIDTH, type BubbleSprites, TAIL_HEIGHT, loadBubbleSprites, renderBubbleCanvas } from './bubbleRenderer';
 
@@ -93,7 +94,9 @@ export class VoiceStageEngine {
   private hazeOverlay: PIXI.Graphics;
   private dotOverlay: PIXI.TilingSprite | null = null;
   private modelLayer: PIXI.Container;
-  private model: Live2DModel | null = null;
+  private model: Live2DModel<Cubism4InternalModel> | null = null;
+  private loading = Promise.resolve();
+  private resetSimulation?: () => void;
   private modelBaseScale = 1;
   private particleLayer: PIXI.Container;
   private particles: ParticleEntry[] = [];
@@ -107,6 +110,7 @@ export class VoiceStageEngine {
   private hdBgTex: PIXI.Texture | null = null;
   private customBgTex: PIXI.Texture | null = null;
   private loadedCustomBgUrl: string | null = null;
+  private customLoad?: Promise<void>;
   private currentPrepared: PreparedEntry | null = null;
   private appliedBgPreset: BackgroundPreset | null = null;
   private renderedBubbleText: string | null = null;
@@ -161,15 +165,19 @@ export class VoiceStageEngine {
   }
 
   private async loadStaticResources(): Promise<void> {
-    await document.fonts.ready.catch(() => undefined);
-    this.bubbleSprites = await loadBubbleSprites();
-    const dotTex = await PIXI.Assets.load<PIXI.Texture>('./game-ui/bg_common_ptn_dot_s.png').catch(() => null);
+    const [sprites, dotTex, fb] = await Promise.all([
+      loadBubbleSprites(),
+      PIXI.Assets.load<PIXI.Texture>('./game-ui/bg_common_ptn_dot_s.png').catch(() => null),
+      PIXI.Assets.load<PIXI.Texture>('./game-ui/bg_sekai.png').catch(() => null),
+      document.fonts.load('32px "FOT-RodinNTLGPro-DB"').catch(() => undefined),
+    ]);
+    this.bubbleSprites = sprites;
+    this.renderedBubbleText = null;
     if (dotTex && !this.destroyed) {
       this.dotOverlay = new PIXI.TilingSprite(dotTex, STAGE_LOGICAL_WIDTH, STAGE_LOGICAL_HEIGHT);
       this.dotOverlay.alpha = 0.14;
       this.bgLayer.addChild(this.dotOverlay);
     }
-    const fb = await PIXI.Assets.load<PIXI.Texture>('./game-ui/bg_sekai.png').catch(() => null);
     if (fb && !this.destroyed) this.fallbackBgTex = fb;
     if (this.destroyed) return;
     this.applyVisualState();
@@ -204,29 +212,42 @@ export class VoiceStageEngine {
     }
   }
 
-  async loadEntry(prepared: PreparedEntry): Promise<void> {
+  loadEntry(prepared: PreparedEntry): Promise<void> {
+    // Texture.fromURL shares a global cache. Serialize ownership transfers so
+    // an obsolete load can never destroy a newer model's textures.
     const seq = ++this.loadSeq;
+    const task = this.loading.then(() => this.loadModel(prepared, seq));
+    this.loading = task.catch(() => {});
+    return task;
+  }
+
+  private async loadModel(prepared: PreparedEntry, seq: number): Promise<void> {
     await this.initPromise;
     if (seq !== this.loadSeq || this.destroyed) return;
-    this.currentPrepared = prepared;
-    this.hdBgTex = prepared.bgUrl ? await PIXI.Assets.load<PIXI.Texture>(prepared.bgUrl).catch(() => null) : null;
+    const [res, background] = await Promise.all([
+      fetch(prepared.modelUrl),
+      prepared.bgUrl ? PIXI.Assets.load<PIXI.Texture>(prepared.bgUrl).catch(() => null) : null,
+    ]);
     if (seq !== this.loadSeq || this.destroyed) return;
 
     if (this.model) {
       this.modelLayer.removeChild(this.model);
-      this.model.destroy();
+      this.model.destroy({ texture: true, baseTexture: true });
       this.model = null;
+      this.resetSimulation = undefined;
     }
 
-    const res = await fetch(prepared.modelUrl);
-    if (seq !== this.loadSeq || this.destroyed) return;
     if (!res.ok) throw new Error(`无法读取模型配置（状态码 ${res.status}）`);
     const modelJson = await res.json();
     if (seq !== this.loadSeq || this.destroyed) return;
 
     const refs = modelJson.FileReferences || {};
     if (refs.Moc) refs.Moc = resolveAbsoluteUrl(prepared.modelUrl, refs.Moc);
-    if (refs.Physics) refs.Physics = resolveAbsoluteUrl(prepared.modelUrl, refs.Physics);
+    // Keep the source, not the integrated particle positions, across rewinds.
+    const physics = refs.Physics
+      ? fetch(resolveAbsoluteUrl(prepared.modelUrl, refs.Physics)).then(r => r.json()).catch(() => null)
+      : null;
+    delete refs.Physics;
     if (Array.isArray(refs.Textures)) refs.Textures = refs.Textures.map((t: string) => resolveAbsoluteUrl(prepared.modelUrl, t));
     refs.Motions = {
       ...(prepared.motionUrl ? { Body: [{ File: prepared.motionUrl }] } : {}),
@@ -236,23 +257,46 @@ export class VoiceStageEngine {
     modelJson.url = prepared.modelUrl;
 
     // Keep ParamBreath, but leave head and torso angles to the authored motion.
-    const model = await Live2DModel.from(modelJson, { breathDepth: 0, autoInteract: false, autoUpdate: false });
-    if (seq !== this.loadSeq || this.destroyed) { model.destroy(); return; }
+    const model = await Live2DModel.from(modelJson, { breathDepth: 0, autoInteract: false, autoUpdate: false }) as Live2DModel<Cubism4InternalModel>;
+    const rig = await physics;
+    if (seq !== this.loadSeq || this.destroyed) { model.destroy({ texture: true, baseTexture: true }); return; }
 
+    this.currentPrepared = prepared;
+    this.hdBgTex = background;
     this.model = model;
     model.anchor.set(0.5);
     this.modelBaseScale = (STAGE_LOGICAL_HEIGHT * 1.95) / Math.max(1, model.internalModel.height || 1000);
-    const internal = model.internalModel as unknown as {
-      on: (ev: string, fn: () => void) => void;
-      coreModel?: { setParameterValueById: (id: string, val: number, weight?: number) => void };
+    const internal = model.internalModel;
+    const runtime = Live2DFactory.findRuntime(internal.settings);
+    const core = internal.coreModel;
+    const initialParams = core.getModel().parameters.values.slice();
+    const initialParts = core.getModel().parts.opacities.slice();
+    this.resetSimulation = () => {
+      core.getModel().parameters.values.set(initialParams);
+      core.getModel().parts.opacities.set(initialParts);
+      core.saveParameters();
+      internal.breath._currentTime = 0;
+      if (rig && runtime) internal.physics = runtime.createPhysics(core, rig);
+      const blink = internal.eyeBlink;
+      if (blink) {
+        blink._userTimeSeconds = blink._blinkingState = blink._nextBlinkingTime = blink._stateStartTimeSeconds = 0;
+        // Only affects the fallback blink when no authored motion is active.
+        let seed = prepared.entry.id;
+        blink.determinNextBlinkingTiming = () => {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          return blink._userTimeSeconds + (seed / 2 ** 32) * (2 * blink._blinkingIntervalSeconds - 1);
+        };
+      }
     };
-    internal.on('beforeModelUpdate', () => {
-      try { internal.coreModel?.setParameterValueById('ParamMouthOpenY', this.currentMouthOpen, 1); } catch { /* ignore */ }
+    // The Cubism declaration omits Pixi's inherited EventEmitter methods.
+    (internal as unknown as PIXI.utils.EventEmitter).on('beforeModelUpdate', () => {
+      core.setParameterValueById('ParamMouthOpenY', this.currentMouthOpen, 1);
     });
 
     this.modelLayer.addChild(model);
     this.applyModelTransform();
     await this.restartMotionsAtZero();
+    if (seq !== this.loadSeq || this.destroyed) return;
     this.applyVisualState();
     this.stepAt(0, 1 / 60, prepared.lipSync);
   }
@@ -262,15 +306,8 @@ export class VoiceStageEngine {
     const model = this.model;
     const revision = ++this.motionSeq;
     model.stopMotions();
-    const internal = model.internalModel as unknown as {
-      parallelMotionManager?: Array<{
-        stopAllMotions: () => void;
-        queueManager?: { _motions?: Array<{ _motion?: { setIsLoop?: (v: boolean) => void; setIsLoopFadeIn?: (v: boolean) => void } }> };
-      }>;
-    };
-    if (Array.isArray(internal.parallelMotionManager)) {
-      for (const mgr of internal.parallelMotionManager) mgr?.stopAllMotions?.();
-    }
+    const internal = model.internalModel;
+    for (const manager of internal.parallelMotionManager) manager.stopAllMotions();
 
     const motionList: { group: string; index: number; priority: MotionPriority }[] = [];
     if (this.currentPrepared.motionUrl) motionList.push({ group: 'Body', index: 0, priority: MotionPriority.FORCE });
@@ -288,27 +325,30 @@ export class VoiceStageEngine {
       const faceQueue = faceSlotIndex >= 0 ? internal.parallelMotionManager?.[faceSlotIndex]?.queueManager?._motions : undefined;
       if (Array.isArray(faceQueue)) {
         for (const entry of faceQueue) {
-          entry?._motion?.setIsLoop?.(true);
-          entry?._motion?.setIsLoopFadeIn?.(false);
+          const motion = entry._motion as { setIsLoop?: (loop: boolean) => void; setIsLoopFadeIn?: (loop: boolean) => void };
+          motion.setIsLoop?.(true);
+          motion.setIsLoopFadeIn?.(false);
         }
       }
     }
-    this.model.elapsedTime = performance.now();
+    this.resetSimulation?.();
+    this.model.elapsedTime = 0;
     this.model.deltaTime = 0;
   }
 
   async seekTo(timeSec: number): Promise<void> {
     const { model, currentPrepared: prepared } = this;
     if (!model || !prepared || this.destroyed) return;
-    await this.restartMotionsAtZero();
-    if (model !== this.model || prepared !== this.currentPrepared || this.destroyed) return;
+    const restart = this.restartMotionsAtZero();
+    const revision = this.motionSeq;
+    await restart;
+    if (revision !== this.motionSeq || model !== this.model || prepared !== this.currentPrepared || this.destroyed) return;
     if (timeSec > 0) {
       this.currentMouthOpen = 0;
       model.internalModel.update(0, model.elapsedTime);
       model.elapsedTime += timeSec * 1000 - 1000 / 60;
     }
-    const { breath } = model.internalModel as unknown as { breath?: { _currentTime: number } };
-    if (breath && typeof breath._currentTime === 'number') breath._currentTime = timeSec;
+    model.internalModel.breath._currentTime = timeSec;
     this.stepAt(timeSec, 1 / 60, prepared.lipSync);
   }
 
@@ -319,26 +359,29 @@ export class VoiceStageEngine {
     if (prevViewport !== this.visualState.viewport) this.resizePreview();
     if (next.customBgDataUrl !== undefined && next.customBgDataUrl !== this.loadedCustomBgUrl) {
       this.loadedCustomBgUrl = next.customBgDataUrl;
-      this.customBgTex?.destroy(false);
+      this.customBgTex?.destroy(true);
       this.customBgTex = null;
-      if (next.customBgDataUrl) {
-        const targetUrl = next.customBgDataUrl;
-        try {
-          const tex = await PIXI.Texture.fromURL(targetUrl);
-          if (this.destroyed || this.loadedCustomBgUrl !== targetUrl) { tex.destroy(false); return; }
-          this.customBgTex = tex;
-        } catch {
-          if (!this.destroyed && this.loadedCustomBgUrl === targetUrl) this.customBgTex = null;
+      const targetUrl = next.customBgDataUrl;
+      this.customLoad = targetUrl ? PIXI.Texture.fromURL(targetUrl).then((tex) => {
+        if (this.destroyed || this.loadedCustomBgUrl !== targetUrl) tex.destroy(true);
+        else this.customBgTex = tex;
+      }).catch(() => {
+        if (this.loadedCustomBgUrl === targetUrl) {
+          this.loadedCustomBgUrl = null;
+          throw Error('无法读取自定义背景，请重新选择有效的图片');
         }
-      }
+      }) : undefined;
     }
+    if (this.customLoad) await this.customLoad;
+    if (this.destroyed) return;
     this.applyVisualState();
     this.renderFrame();
   }
 
   private resizeStage(width: number, height: number): void {
     const scale = height / STAGE_LOGICAL_HEIGHT;
-    this.app.renderer.resize(width, height);
+    if (this.app.renderer.width !== width || this.app.renderer.height !== height)
+      this.app.renderer.resize(width, height);
     this.rootStage.scale.set(scale);
     this.rootStage.position.set((width - STAGE_LOGICAL_WIDTH * scale) / 2, 0);
   }
@@ -400,10 +443,10 @@ export class VoiceStageEngine {
     }
   }
 
-  stepAt(timeSec: number, dtSec: number, lipSync?: LipSyncData | null): void {
+  stepAt(timeSec: number, dtSec: number, lipSync?: LipSyncData | null, sample?: number): void {
     const t = Math.max(0, timeSec);
     if (lipSync && lipSync.rms.length > 0 && timeSec <= lipSync.durationSec) {
-      this.currentMouthOpen = lipSync.rms[Math.min(lipSync.rms.length - 1, Math.max(0, Math.floor(timeSec * lipSync.fps)))] || 0;
+      this.currentMouthOpen = lipSync.rms[Math.min(lipSync.rms.length - 1, sample ?? Math.floor(t * lipSync.fps))] || 0;
     } else {
       this.currentMouthOpen = 0;
     }
@@ -420,6 +463,7 @@ export class VoiceStageEngine {
     width: number; height: number; fps: number; totalFrames: number; lipSync: LipSyncData;
     unpremultiplyAlpha: boolean; onProgress: (frame: number, total: number) => void;
     isCancelled: () => boolean; codec?: VideoEncoderConfig;
+    slots?: [Uint8Array, Uint8Array];
     transform?: (source: HTMLCanvasElement) => HTMLCanvasElement;
     onBatch: (bytes: Uint8Array, frames: number) => Promise<void>;
   }): Promise<void> {
@@ -432,17 +476,19 @@ export class VoiceStageEngine {
     try {
       await this.restartMotionsAtZero();
       const dtSec = 1 / fps;
+      const draw = (f: number) => {
+        if (gl.isContextLost() || gl.drawingBufferWidth !== width || gl.drawingBufferHeight !== height)
+          throw Error('显卡无法提供完整画面，请关闭占用显存的程序或降低分辨率后重试');
+        this.stepAt(f / fps, f === 0 ? 1 / 60 : dtSec, lipSync, Math.floor(f * lipSync.fps / fps));
+      };
       if (opts.codec) {
-        await encodeCanvas(this.app.view as HTMLCanvasElement, opts.codec, totalFrames, (f) => this.stepAt(f * dtSec, dtSec, lipSync), isCancelled, onBatch, onProgress, opts.transform);
+        await encodeCanvas(this.app.view as HTMLCanvasElement, opts.codec, totalFrames, draw, isCancelled, onBatch, onProgress, opts.transform);
         return;
       }
-      const batchBuf = new Uint8Array(frameBytes * batchSize);
-      let batchCount = 0;
-      for (let f = 0; f < totalFrames; f++) {
-        if (isCancelled()) break;
-        this.stepAt(f * dtSec, dtSec, lipSync);
-        const singleBuf = batchBuf.subarray(batchCount * frameBytes, (batchCount + 1) * frameBytes);
+      const read = (f: number, singleBuf: Uint8Array) => {
+        draw(f);
         gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, singleBuf);
+        if (gl.getError() !== gl.NO_ERROR) throw Error('显卡读取画面失败，请降低分辨率后重试');
         if (unpremultiplyAlpha) {
           for (let i = 0; i < frameBytes; i += 4) {
             const a = singleBuf[i + 3];
@@ -457,12 +503,21 @@ export class VoiceStageEngine {
             }
           }
         }
+      };
+      if (opts.slots) {
+        await streamFrames(opts.slots, totalFrames, read, onBatch, isCancelled, onProgress);
+        return;
+      }
+      const batchBuf = new Uint8Array(frameBytes * batchSize);
+      let batchCount = 0;
+      for (let f = 0; f < totalFrames; f++) {
+        if (isCancelled()) break;
+        read(f, batchBuf.subarray(batchCount * frameBytes, (batchCount + 1) * frameBytes));
         batchCount++;
         if (batchCount === batchSize || f === totalFrames - 1) {
           await onBatch(batchBuf.subarray(0, batchCount * frameBytes), batchCount);
           batchCount = 0;
           onProgress(f + 1, totalFrames);
-          await new Promise((r) => setTimeout(r, 0));
         }
       }
     } finally {
@@ -473,7 +528,10 @@ export class VoiceStageEngine {
 
   destroy(): void {
     this.destroyed = true;
-    this.model?.destroy();
+    this.model?.destroy({ texture: true, baseTexture: true });
+    this.resetSimulation = undefined;
+    this.customBgTex?.destroy(true);
+    for (const p of this.particles) p.sprite.texture.destroy(true);
     this.model = null;
     this.bubbleTexture.destroy(true);
     this.app.destroy(true, { children: true });

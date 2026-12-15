@@ -1,4 +1,4 @@
-// Encode the WebGL canvas before crossing the renderer / Python boundary.
+// Encode on the WebView side so only the H.264 bitstream crosses IPC.
 export async function canvasCodec(width: number, height: number, fps: number) {
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') return;
   const config: VideoEncoderConfig = {

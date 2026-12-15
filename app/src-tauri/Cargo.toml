@@ -14,7 +14,9 @@ serde_json = "1"
 base64 = "0.22"
 getrandom = "0.4"
 rfd = { version = "0.18", default-features = false }
-windows-sys = { version = "0.61", features = ["Win32_System_JobObjects", "Win32_Security", "Win32_Foundation", "Win32_System_Threading"] }
+webview2-com = "0.39"
+windows-core = "0.62"
+windows-sys = { version = "0.61", features = ["Win32_System_JobObjects", "Win32_Security", "Win32_Foundation", "Win32_System_Threading", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 
 semver = "1"
 anyhow = "1"
@@ -25,7 +27,7 @@ sha2 = "0.10"
 aes = "0.8"
 cbc = { version="0.1", features=["alloc"] }
 rmp-serde = "1"
-reqwest = { version="0.13", default-features=false, features=["blocking", "native-tls", "gzip", "json", "cookies"] }
+reqwest = { version="0.13", default-features=false, features=["blocking", "native-tls", "gzip", "json"] }
 unity-rs-core = "=0.7.1"
 cridecoder = "=0.3.9"
 hound = "3.5"

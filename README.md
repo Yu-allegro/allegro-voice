@@ -25,9 +25,21 @@ npm run build:win
 
 ## Optional checks
 
+For repeatability checks, launch `AllegroVoice.exe --software-rendering` to request Windows WARP. This uses a separate WebView profile and starts with software encoding selected. Expect slower preview. GPU rasterization can differ by a rounding step even with identical Live2D geometry. Keep the same runtime, assets, settings and FFmpeg version when comparing outputs.
+
+Studio records the position of the last interrupted group export. Select the same group, directory and format to continue with current settings. Confirm earlier files are present before continuing. The button is hidden if the data version or ordered voice IDs changed. Starting a full group export always starts at the first voice.
+
 For a hidden smoke test, set `ALLEGRO_PREVIEW_SMOKE_DIR` to an absolute disposable directory for that process only. The executable writes `report.json` and test exports there. An empty profile tests startup. A prepared `data-cache` with entry 7441 or 7348 and FFmpeg on PATH exercises playback, seeking, transcript export and all three video formats. Add `ALLEGRO_TEST_IMPORT=1` only to test copying the local 1.x resource cache into a fresh test directory. Set `ALLEGRO_TEST_GROUP=1` with a fully cached test group to verify batch MP4 export at 1080p/30 fps. Never use your working profile as the smoke directory.
 
-To check MP4 color reproduction, use a disposable smoke profile containing cached entry 7450. Set `ALLEGRO_TEST_COLOR=1` for that run and then run `node scripts/check-studio-color.mjs <smoke-directory>` with FFmpeg and ffprobe on PATH. It checks the stream tags, frame count and decoded RGB block averages against the WebGL preview in hardware-preferred and software BT.709 limited-range modes, plus the fast encoder-native mode.
+Use one test mode per run. Keep FFmpeg and ffprobe on PATH.
+
+| Mode | Fixture and checks |
+| --- | --- |
+| `ALLEGRO_TEST_COLOR=1` | Cache entry 7450. Run `node scripts/check-studio-color.mjs <smoke-directory>` to check MP4 tags, frame count and decoded RGB block averages against WebGL. |
+| `ALLEGRO_TEST_BENCH=1` | Cache entry 7441 or 7348. Run `node scripts/check-studio-bench.mjs <smoke-directory>` after export. Measures 60 seeks, repeated 360p renders, a 30-frame 4K60 ProRes clip and the binary fallback. WARP runs also require identical raw and decoded 360p frames. |
+| `ALLEGRO_TEST_STRESS=1` | Fully cache the group containing 7441. Produces 1,000 separate 320×180 ProRes clips of 15 frames each, cycling through the group. Use an empty export directory and allow several minutes. |
+
+`readyMs` runs from WebView navigation to a mounted UI and loaded catalog. It excludes process startup and model preparation. `sendMs` includes backpressure from FFmpeg and can overlap rendering. For a cache-only benchmark, set `ALLEGRO_TEST_FIXTURE` to the disposable profile containing 7441–7461 and run `npm run test:rust -- cached_batch -- --ignored --nocapture`.
 
 For the motion cache regression, point `ALLEGRO_REPAIR_FIXTURE` at a disposable copy of a Studio profile containing entries 7441–7461. Run `cargo test --locked --release --manifest-path app/src-tauri/Cargo.toml repair_motion_fixture -- --ignored --nocapture`. This can fetch missing assets and writes only to that test profile. It checks the original motion and expression for every voice.
 

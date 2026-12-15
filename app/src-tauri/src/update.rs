@@ -214,11 +214,12 @@ pub async fn check_update() -> Result<Option<Update>, String> {
 }
 #[tauri::command]
 pub async fn install_update(app: AppHandle, version: String, digest: String) -> Result<(), String> {
-    if app.state::<crate::Paths>().smoke || app.state::<crate::export::Exports>().active() {
-        return Err("测试或导出期间无法安装更新".into());
-    }
     if INSTALLING.swap(true, Ordering::SeqCst) {
         return Err("正在安装更新".into());
+    }
+    if app.state::<crate::Paths>().smoke || app.state::<crate::export::Exports>().active() {
+        INSTALLING.store(false, Ordering::SeqCst);
+        return Err("测试或导出期间无法安装更新".into());
     }
     let result = tauri::async_runtime::spawn_blocking(move || {
         install(&version, &digest).map_err(|e| format!("{e:#}"))

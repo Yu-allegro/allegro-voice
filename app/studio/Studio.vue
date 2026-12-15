@@ -34,6 +34,7 @@ import {
 import type { CatalogData, VoiceEntry, VoiceGroup, BackgroundPreset, ExportFormat } from './lib/types'
 import { call, invoke, pick, catalog, prepare, ext, frames, render, join, type Info, type Config } from './native'
 import { usePlayer } from './player'
+import { resumeIndex, type Checkpoint } from './lib/batch'
 import Transport from './Transport.vue'
 import { useUpdates } from './updates'
 import { themeFor } from './theme'
@@ -90,7 +91,14 @@ const dark = ref(localStorage.theme === 'dark'),
   tab = ref<'birthdayGroups' | 'otherGroups'>('birthdayGroups'),
   q = ref(''),
   favOnly = ref(false)
-const favorites = ref(new Set<string>(JSON.parse(localStorage.voiceStars || '[]')))
+function savedFavorites(): Set<string> {
+  try {
+    const keys: unknown = JSON.parse(localStorage.voiceStars || '[]')
+    if (Array.isArray(keys)) return new Set(keys.filter((key) => typeof key === 'string'))
+  } catch { /* Keep the stored value intact until the user edits favorites. */ }
+  return new Set()
+}
+const favorites = ref(savedFavorites())
 function star(g: VoiceGroup) {
   const set = favorites.value
   if (set.has(g.key)) set.delete(g.key)
@@ -131,7 +139,7 @@ const preset = ref(info.smoke ? 0 : Number(localStorage.voiceFrame) || 0),
   y = ref(0)
 const options = reactive({
   format: 'mp4' as ExportFormat,
-  hardware: localStorage.hardware !== 'false',
+  hardware: !info.softwareRendering && localStorage.hardware !== 'false',
   fast: !info.smoke && localStorage.mp4Fast === 'true',
   fps: Number(localStorage.fps) === 30 ? 30 : 60,
 })
@@ -306,20 +314,32 @@ function scale(d: number) {
   zoom.value = Math.min(3, Math.max(0.3, Math.round((zoom.value + d) * 100) / 100))
 }
 let drag: { id: number; x: number; y: number } | undefined
+let controller: AbortController | undefined
+function cancelJob() {
+  cancel.value = true
+  controller?.abort()
+}
 function grab(e: PointerEvent) {
   if (!item.value || lock.value) return
   ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
   drag = { id: e.pointerId, x: e.clientX, y: e.clientY }
 }
 function move(e: PointerEvent) {
-  if (!drag || drag.id !== e.pointerId) return
+  if (!drag || drag.id !== e.pointerId || lock.value) return
   const k = 1080 / (host.value?.clientHeight || 540)
   x.value += (e.clientX - drag.x) * k
   y.value += (e.clientY - drag.y) * k
   drag.x = e.clientX
   drag.y = e.clientY
 }
-async function job(kind: 'cache' | 'one' | 'all' | 'text') {
+const checkpoint = shallowRef(info.checkpoint)
+const resumeAt = computed(() => resumeIndex(checkpoint.value, group.value, cfg.value.outputDir,
+  options.format, data.value?.status.dataVersion || ''))
+async function saveProgress(next: Checkpoint | null) {
+  await call('checkpoint', { checkpoint: next })
+  checkpoint.value = next
+}
+async function job(kind: 'cache' | 'one' | 'all' | 'text', start = 0) {
   const g = group.value,
     stage = engine.value,
     original = item.value
@@ -328,19 +348,26 @@ async function job(kind: 'cache' | 'one' | 'all' | 'text') {
   if (exportVideo && (!stage || !original)) return
   right.value = true
   cancel.value = false
-  progress.value = 0
+  controller = new AbortController()
+  progress.value = start / Math.max(1, g.entries.length)
   busy.value = '准备中'
   const out = kind === 'one' ? cfg.value.outputDir : join(cfg.value.outputDir, g.key)
+  const batch = kind === 'all' ? {
+    key: g.key, directory: cfg.value.outputDir, format: options.format,
+    version: data.value?.status.dataVersion || '', ids: g.entries.map(e => e.id),
+  } : undefined
+  let done = start
   if (exportVideo) stop()
   try {
-    if (kind === 'text' || kind === 'all') await call('text', { groupKey: g.key, outputDir: out })
+    if (batch && !start) await saveProgress({ ...batch, next: 0 })
+    if (kind === 'text' || (kind === 'all' && !start)) await call('text', { groupKey: g.key, outputDir: out })
     if (kind === 'text') {
       tell('已保存台词文本和 JSON')
       return
     }
     const queue = kind === 'one' ? [original!.entry] : g.entries
-    let done = 0
-    for (const [i, e] of queue.entries()) {
+    for (let i = start; i < queue.length; i++) {
+      const e = queue[i]
       if (cancel.value) break
       busy.value = `${exportVideo ? '导出' : '缓存'} ${i + 1} / ${queue.length} · ${e.characterName}`
       const p = kind === 'one' ? original! : await prepare(e.id)
@@ -352,6 +379,7 @@ async function job(kind: 'cache' | 'one' | 'all' | 'text') {
       if (cancel.value) break
       if (exportVideo) {
         if (kind === 'all') await stage!.loadEntry(p)
+        if (cancel.value) break
         const file = `${e.id}_${e.characterName.replace(/[<>:"/\\|?*]/g, '_')}.${ext(options.format)}`
         await render(
           stage!,
@@ -361,16 +389,19 @@ async function job(kind: 'cache' | 'one' | 'all' | 'text') {
           join(out, file),
           () => cancel.value,
           (f) => (progress.value = (i + f) / queue.length),
+          controller.signal,
         )
       }
       done++
+      // Advance only after FFmpeg has closed and the final rename succeeded.
+      if (batch) await saveProgress(done === queue.length ? null : { ...batch, next: done })
       progress.value = done / queue.length
     }
     tell(`${cancel.value ? '已停止' : exportVideo ? '导出完成' : '缓存完成'} · ${done}/${queue.length}`)
     return done
   } catch (e) {
-    if (cancel.value) tell('已取消')
-    else fail(e)
+    if (cancel.value) tell(batch ? `已取消，已完成 ${done}/${g.entries.length} 条` : '已取消')
+    else fail(`${busy.value} · ${e}`)
   } finally {
     try {
       if (exportVideo && stage && original) {
@@ -381,6 +412,7 @@ async function job(kind: 'cache' | 'one' | 'all' | 'text') {
     } catch (e) {
       fail(e)
     }
+    controller = undefined
     busy.value = ''
   }
 }
@@ -431,7 +463,7 @@ onMounted(async () => {
           options.fps = 30
           options.hardware = true
           tail.value = 0
-          const count = await job('all')
+          const count = await job('all', resumeAt.value)
           if (count === undefined || error.value) throw Error(notice.value || 'Group export failed')
           return count
         },
@@ -444,6 +476,7 @@ onMounted(async () => {
   }
 })
 onBeforeUnmount(() => {
+  cancelJob()
   window.removeEventListener('keydown', key)
   clearTimeout(timer)
 })
@@ -453,7 +486,7 @@ onBeforeUnmount(() => {
     <header>
       <img class="mark" src="../build/icon.png" alt="" draggable="false" />
       <strong class="brand">Allegro <b>Voice</b></strong
-      ><small class="version">{{ info.shellVersion }}</small>
+      ><small class="version">{{ info.shellVersion }}{{ info.softwareRendering ? ' · WARP' : '' }}</small>
       <span class="spacer" />
       <button
         class="source"
@@ -508,6 +541,7 @@ onBeforeUnmount(() => {
           <div
             v-for="g in groups"
             :key="g.key"
+            v-memo="[g, g.key === group?.key, favorites.has(g.key), lock]"
             :style="{ '--tint': g.accentColor }"
             :class="['group', { selected: g.key === group?.key }]"
           >
@@ -635,6 +669,7 @@ onBeforeUnmount(() => {
             <button
               v-for="(e, i) in group?.entries"
               :key="e.id"
+              v-memo="[e, i, entry?.id === e.id, playing && e.id === entry?.id, cached.has(e.id), lock]"
               :class="['take', { selected: entry?.id === e.id }]"
               :disabled="lock"
               :title="e.serif"
@@ -770,7 +805,7 @@ onBeforeUnmount(() => {
           <template v-if="busy"
             ><progress :value="progress" max="1" /><span class="truncate"
               >{{ busy }} · {{ Math.round(progress * 100) }}%</span
-            ><button class="border" @click="cancel = true" :disabled="cancel">
+            ><button class="border" @click="cancelJob" :disabled="cancel">
               <Square />{{ cancel ? '正在停止…' : '取消任务' }}
             </button></template
           >
@@ -789,8 +824,11 @@ onBeforeUnmount(() => {
               <Download />导出当前语音</button
             ><button class="border" :disabled="!item || lock || loading" @click="job('all')">
               导出整组
-            </button></template
-          >
+            </button>
+            <button v-if="resumeAt" class="border resume" :disabled="!item || lock || loading"
+              title="保留之前的条目，后续使用当前画面和视频设置。请先核对输出目录。"
+              @click="job('all', resumeAt)">按当前设置从第 {{ resumeAt + 1 }} 条继续</button>
+          </template>
         </div>
       </aside>
     </div>

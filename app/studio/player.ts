@@ -1,6 +1,6 @@
 import { ref, shallowRef, computed, onBeforeUnmount } from 'vue'
 import type { PreparedEntry, VoiceEntry } from './lib/types'
-import { VoiceStageEngine } from './stage/VoiceStageEngine'
+import type { VoiceStageEngine } from './stage/VoiceStageEngine'
 import { previewTime } from './lib/timeline'
 import { prepare } from './native'
 
@@ -16,12 +16,15 @@ export function usePlayer(error: (message: unknown) => void) {
     time = ref(0)
   const total = computed(() => Math.max(0.5, (item.value?.lipSync.durationSec || 0) + tail.value))
   let seq = 0,
+    transport = 0,
     frame = 0,
     last = 0,
     resume = false,
     url = '',
     seekFrame = 0
   function stop() {
+    transport++
+    resume = false
     playing.value = false
     audio.pause()
     cancelAnimationFrame(frame)
@@ -63,60 +66,78 @@ export function usePlayer(error: (message: unknown) => void) {
     }
     const p = item.value
     if (!p) return
+    const turn = ++transport
+    resume = false
     if (time.value >= total.value) {
       time.value = 0
-      await engine.value?.seekTo(0)
+      try {
+        await engine.value?.seekTo(0)
+      } catch (e) {
+        if (turn === transport) error(e)
+        return
+      }
+      if (turn !== transport) return
     }
     audio.currentTime = Math.min(time.value, p.lipSync.durationSec)
     if (time.value < p.lipSync.durationSec) {
       try {
         await audio.play()
       } catch (e) {
-        if (item.value === p) error(e)
+        if (turn === transport) error(e)
         return
       }
     }
-    if (item.value !== p) return
+    if (turn !== transport) return
     playing.value = true
     last = performance.now()
     cancelAnimationFrame(frame)
     frame = requestAnimationFrame(tick)
   }
   function begin() {
-    resume = playing.value
+    const wasPlaying = playing.value || resume
     stop()
+    resume = wasPlaying
   }
   function seek(t: number) {
     if (playing.value) begin()
+    const turn = ++transport
     time.value = Math.max(0, Math.min(total.value, t))
     cancelAnimationFrame(seekFrame)
-    seekFrame = requestAnimationFrame(() => void engine.value?.seekTo(time.value).catch(error))
+    seekFrame = requestAnimationFrame(() => void engine.value?.seekTo(time.value).catch((e) => {
+      if (turn === transport) error(e)
+    }))
   }
   async function end() {
+    const turn = ++transport
     cancelAnimationFrame(seekFrame)
     try {
       await engine.value?.seekTo(time.value)
     } catch (err) {
+      if (turn !== transport) return
       resume = false
       error(err)
       return
     }
-    if (resume && !playing.value && time.value < total.value) await toggle()
+    if (turn !== transport) return
+    const restart = resume && !playing.value && time.value < total.value
     resume = false
+    if (restart) await toggle()
   }
   async function load(entry: VoiceEntry, costume = '', play = true) {
     clear()
     const mine = seq
     loading.value = true
     try {
-      const p = await prepare(entry.id, costume)
-      if (mine !== seq) return
-      const response = await fetch(p.voiceUrl)
-      if (!response.ok) throw Error('读取语音失败')
-      const wave = await response.blob()
+      const [p, { VoiceStageEngine }] = await Promise.all([prepare(entry.id, costume), import('./stage/VoiceStageEngine')])
       if (mine !== seq) return
       if (!engine.value) engine.value = new VoiceStageEngine(host.value!)
-      await engine.value.loadEntry(p)
+      const [wave] = await Promise.all([
+        fetch(p.voiceUrl).then((response) => {
+          if (!response.ok) throw Error(`读取语音 ${entry.id} 失败，请重新缓存该语音`)
+          return response.blob()
+        }),
+        engine.value.loadEntry(p),
+      ])
       if (mine !== seq) return
       url = URL.createObjectURL(wave)
       audio.src = url

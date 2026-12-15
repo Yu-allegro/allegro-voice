@@ -3,6 +3,7 @@ mod assets;
 mod catalog;
 mod export;
 mod library;
+mod shared;
 mod update;
 fn num(v: &Value, key: &str) -> u64 {
     v[key].as_u64().unwrap_or(0)
@@ -59,11 +60,19 @@ impl Paths {
     }
 }
 
+fn software_rendering() -> bool {
+    env::args_os().any(|arg| arg == "--software-rendering")
+}
+
 #[tauri::command]
 fn app_info(paths: State<Paths>) -> Value {
     json!({"platform":"tauri", "shellVersion":env!("CARGO_PKG_VERSION"),
+        "softwareRendering":software_rendering(),
+        "checkpoint":read_json(&paths.data.join("batch.json")).ok(),
         "webVersion":env!("CARGO_PKG_VERSION"), "otaActive":false,
         "defaultOutputDir":paths.output,"cacheDir":paths.data.join("data-cache"),"smoke":paths.smoke, "smokeGroup":paths.smoke_group,
+        "smokeBench":paths.smoke && env::var("ALLEGRO_TEST_BENCH").as_deref()==Ok("1"),
+        "smokeStress":paths.smoke && env::var("ALLEGRO_TEST_STRESS").as_deref()==Ok("1"),
         "smokeColor":paths.smoke && env::var("ALLEGRO_TEST_COLOR").as_deref()==Ok("1"), "smokeImport":paths.smoke && env::var("ALLEGRO_TEST_IMPORT").as_deref()==Ok("1")})
 }
 #[tauri::command]
@@ -145,8 +154,23 @@ fn smoke_result(app: tauri::AppHandle, paths: State<Paths>, report: Value) -> Re
 fn main() {
     let mut context = tauri::generate_context!();
     let smoke = env::var_os("ALLEGRO_PREVIEW_SMOKE_DIR").map(PathBuf::from);
-    if smoke.is_some() {
-        context.config_mut().app.windows[0].visible = false;
+    let window = &mut context.config_mut().app.windows[0];
+    if software_rendering() {
+        // Supplying arguments replaces Wry's autoplay default.
+        window.additional_browser_args =
+            Some("--use-angle=d3d11-warp --autoplay-policy=no-user-gesture-required".into());
+        window.data_directory = Some("software-renderer".into());
+    }
+    if let Some(dir) = &smoke {
+        assert!(dir.is_absolute(), "测试目录需要绝对路径");
+        window.visible = false;
+        // Isolate WebView localStorage and browser caches as well as Rust data.
+        let folder = if software_rendering() {
+            "webview-warp"
+        } else {
+            "webview"
+        };
+        env::set_var("WEBVIEW2_USER_DATA_FOLDER", dir.join(folder));
     }
     tauri::Builder::default()
         .on_window_event(|_, event| {
@@ -185,7 +209,14 @@ fn main() {
             if smoke.is_some() {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_secs(if smoke_group { 360 } else { 90 }));
+                    let seconds = if env::var("ALLEGRO_TEST_STRESS").as_deref() == Ok("1") {
+                        3600
+                    } else if smoke_group {
+                        360
+                    } else {
+                        90
+                    };
+                    std::thread::sleep(Duration::from_secs(seconds));
                     handle.exit(2);
                 });
             }
@@ -201,6 +232,7 @@ fn main() {
             open_dir,
             backend::native,
             export::frames,
+            export::share_frames,
             smoke_result
         ])
         .build(context)

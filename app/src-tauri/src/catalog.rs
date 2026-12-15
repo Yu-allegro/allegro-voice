@@ -283,3 +283,24 @@ pub fn export_text(group: &V, out: &Path) -> Result<V> {
     )?;
     Ok(json!({"txtPath":txt,"jsonPath":data}))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn virtual_singer_prefers_the_matching_unit_and_existing_motion() {
+        let master = json!({"character2ds":[
+            {"characterType":"game_character","characterId":21,"assetName":"v2_21miku","unit":"piapro"}
+        ]});
+        let (model, motions) = bundles(&master, 21, "street", &|path| {
+            matches!(
+                path,
+                "live2d/model/21miku_street"
+                    | "live2d/model/v2_21miku_normal"
+                    | "live2d/motion/21miku_motion_base"
+            )
+        });
+        assert_eq!(model, "live2d/model/21miku_street");
+        assert_eq!(motions, ["live2d/motion/21miku_motion_base"]);
+    }
+}

@@ -33,19 +33,35 @@ fn segment(value: &str) -> Result<&str> {
     );
     Ok(value)
 }
-fn packed(data: &[u8]) -> Result<V> {
+fn unpack(data: &[u8]) -> Result<Vec<u8>> {
     use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
     // The same on-disk format as the original backend's pjsk_crypto module.
     let bytes = cbc::Decryptor::<aes::Aes128>::new(FORMAT_KEY.into(), FORMAT_IV.into())
         .decrypt_padded_vec_mut::<Pkcs7>(data)
         .map_err(|_| anyhow::anyhow!("无法读取资源索引"))?;
-    Ok(rmp_serde::from_slice(&bytes)?)
+    Ok(bytes)
+}
+fn packed(data: &[u8]) -> Result<V> {
+    Ok(rmp_serde::from_slice(&unpack(data)?)?)
 }
 fn index(data: &[u8]) -> Result<HashMap<String, String>> {
-    let map = packed(data)?;
-    let bundles = map["bundles"].as_object().context("缺少资源索引")?;
-    Ok(bundles
-        .iter()
+    // Borrow names and hashes directly from the decrypted MessagePack.
+    // Serde skips the large dependency lists and unrelated metadata.
+    #[derive(serde::Deserialize)]
+    struct Bundle<'a> {
+        #[serde(borrow)]
+        hash: Option<&'a str>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Manifest<'a> {
+        #[serde(borrow)]
+        bundles: HashMap<&'a str, Bundle<'a>>,
+    }
+    let bytes = unpack(data)?;
+    let manifest: Manifest = rmp_serde::from_slice(&bytes)?;
+    Ok(manifest
+        .bundles
+        .into_iter()
         .filter(|(name, _)| {
             [
                 "live2d/",
@@ -57,7 +73,7 @@ fn index(data: &[u8]) -> Result<HashMap<String, String>> {
             .iter()
             .any(|p| name.starts_with(p))
         })
-        .map(|(k, v)| (k.clone(), text(v, "hash").to_owned()))
+        .map(|(k, v)| (k.to_owned(), v.hash.unwrap_or_default().to_owned()))
         .collect())
 }
 fn http() -> Result<Client> {
@@ -339,7 +355,7 @@ impl Library {
             .context("找不到语音")
     }
     pub fn status(&self, local: &str, ffmpeg: Option<PathBuf>) -> V {
-        json!({"ready":self.groups().next().is_some(),"mode":if self.snapshot.is_some(){"local"}else{"public"},"dataVersion":text(&self.version,"dataVersion"),"assetVersion":text(&self.version,"assetVersion"),"appVersion":text(&self.version,"appVersion"),"localServerDir":local,"hasLocalServer":!local.is_empty()&&Path::new(local).join("active-snapshot.json").is_file(),"bundleCount":self.hashes.len(),"ffmpegAvailable":ffmpeg.is_some(),"ffmpegPath":ffmpeg,"acceptsEncodedVideo":true})
+        json!({"ready":self.groups().next().is_some(),"mode":if self.snapshot.is_some(){"local"}else{"public"},"dataVersion":text(&self.version,"dataVersion"),"assetVersion":text(&self.version,"assetVersion"),"appVersion":text(&self.version,"appVersion"),"localServerDir":local,"hasLocalServer":!local.is_empty()&&Path::new(local).join("active-snapshot.json").is_file(),"bundleCount":self.hashes.len(),"ffmpegAvailable":ffmpeg.is_some(),"ffmpegPath":ffmpeg})
     }
     pub fn bundle(&self, name: &str) -> Result<Vec<u8>> {
         ensure!(
@@ -472,6 +488,26 @@ pub fn import_resources(source: &Path, dir: &Path) -> Result<Library> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn projected_index_preserves_hashes_and_ignores_unrelated_assets() -> Result<()> {
+        use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+        let manifest = json!({"bundles":{
+            "live2d/model/test":{"hash":"one","dependencies":["large","list"]},
+            "sound/system_live2d/voice/clip":{"hash":"two"},
+            "area/common_bg":{},
+            "music/unrelated":{"hash":"ignored"}
+        }});
+        let data = rmp_serde::to_vec(&manifest)?;
+        let packed = cbc::Encryptor::<aes::Aes128>::new(FORMAT_KEY.into(), FORMAT_IV.into())
+            .encrypt_padded_vec_mut::<Pkcs7>(&data);
+        let projected = index(&packed)?;
+        assert_eq!(projected.len(), 3);
+        assert_eq!(projected["live2d/model/test"], "one");
+        assert_eq!(projected["sound/system_live2d/voice/clip"], "two");
+        assert_eq!(projected["area/common_bg"], "");
+        assert!(index(&packed[..packed.len() - 1]).is_err());
+        Ok(())
+    }
     #[test]
     fn path_segments() {
         for name in ["../secret", ".", "..", "x/y", "c:\\data", ""] {

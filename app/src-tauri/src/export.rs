@@ -8,7 +8,7 @@ use std::{
     os::windows::{io::OwnedHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -22,7 +22,7 @@ pub struct Options {
     format: String,
     audio_path: PathBuf,
     output_path: PathBuf,
-    duration_sec: f64,
+    total_frames: u32,
     hardware: bool,
     encoded_color: Option<VideoColor>,
 }
@@ -69,9 +69,8 @@ fn raw_filter(pixel_format: &str) -> String {
     format!("vflip,scale=in_range=pc:out_range=tv:out_color_matrix=bt709,format={pixel_format},setparams=range=limited:colorspace=bt709:color_primaries=bt709:color_trc=bt709")
 }
 struct Job {
-    id: String,
     child: Child,
-    _guard: OwnedHandle,
+    shared: Option<crate::shared::Frames>,
     start: Instant,
     tmp: PathBuf,
     out: PathBuf,
@@ -87,8 +86,14 @@ impl Drop for Job {
         let _ = fs::remove_file(&self.tmp);
     }
 }
+// Keep the kill-on-close handle reachable while a writer or finisher blocks.
+struct Active {
+    id: String,
+    _guard: OwnedHandle,
+    job: Arc<Mutex<Option<Job>>>,
+}
 #[derive(Default)]
-pub struct Exports(Mutex<Option<Job>>);
+pub struct Exports(Mutex<Option<Active>>);
 pub fn ffmpeg(path: &str) -> Option<PathBuf> {
     if !path.trim().is_empty() {
         let p = PathBuf::from(path.trim());
@@ -171,6 +176,7 @@ impl Exports {
     pub fn start(&self, paths: &Paths, opt: Options) -> Result<Value> {
         let mut slot = self.0.lock().unwrap();
         ensure!(slot.is_none(), "已有导出任务");
+        ensure!(!crate::update::installing(), "正在更新，请重启后再导出");
         let cfg = paths.load().map_err(anyhow::Error::msg)?;
         let exe = ffmpeg(&cfg.ffmpeg_path).context("未找到 FFmpeg，请在设置中指定路径")?;
         let (w, h) = (opt.width, opt.height);
@@ -178,8 +184,7 @@ impl Exports {
             (16..=7680).contains(&w)
                 && (16..=7680).contains(&h)
                 && (1..=120).contains(&opt.fps)
-                && opt.duration_sec.is_finite()
-                && opt.duration_sec > 0.,
+                && opt.total_frames > 0,
             "画面参数无效"
         );
         let ext = match opt.format.as_str() {
@@ -224,7 +229,7 @@ impl Exports {
         } else {
             c.args(["-f", "rawvideo", "-pix_fmt", "rgba", "-s", &size]);
         }
-        c.args(["-r", &fps, "-i", "pipe:0", "-i"]).arg(audio);
+        c.args(["-r", &fps, "-i", "pipe:0", "-i"]).arg(&audio);
         let mut codec = "";
         match ext {
             "mp4" => {
@@ -289,13 +294,25 @@ impl Exports {
         opt.encoded_color
             .unwrap_or(VideoColor::Limited709)
             .apply(&mut c, opt.encoded_color.is_some());
-        let duration = format!("{:.6}", opt.duration_sec);
+        let rate = if ext == "webm" {
+            48000
+        } else {
+            hound::WavReader::open(&audio)
+                .context("无法读取语音，请重新缓存")?
+                .spec()
+                .sample_rate
+        };
+        let samples = (u64::from(opt.total_frames) * u64::from(rate) + u64::from(opt.fps / 2))
+            / u64::from(opt.fps);
+        // MP4 edit lists use the movie clock. The 1 kHz default can truncate
+        // AAC by 29 samples at 44.1 kHz, even when the filter count is exact.
+        if ext != "webm" {
+            c.arg("-movie_timescale").arg(rate.to_string());
+        }
         let mut child = c
             .args([
                 "-af",
-                &format!("apad=whole_dur={duration}"),
-                "-t",
-                &duration,
+                &format!("aresample={rate},apad=whole_len={samples},atrim=end_sample={samples}"),
             ])
             .arg(&tmp)
             .stdin(Stdio::piped())
@@ -322,49 +339,81 @@ impl Exports {
             String::from_utf8_lossy(&tail).to_string()
         });
         let status = json!({"jobId":id,"encoder":codec,"outputPath":out});
-        *slot = Some(Job {
-            id,
+        let job = Job {
             child,
-            _guard: guard,
+            shared: None,
             log: Some(log),
             out,
             tmp,
             start: Instant::now(),
             frames: 0,
-            expected: (opt.duration_sec * opt.fps as f64).round() as usize,
+            expected: opt.total_frames as usize,
             frame_bytes: if opt.encoded_color.is_some() {
                 0
             } else {
                 w * h * 4
             },
+        };
+        *slot = Some(Active {
+            id,
+            _guard: guard,
+            job: Arc::new(Mutex::new(Some(job))),
         });
         Ok(status)
     }
-    fn push(&self, id: &str, bytes: &[u8], count: usize) -> Result<()> {
-        let mut slot = self.0.lock().unwrap();
-        let j = slot
-            .as_mut()
+    fn job(&self, id: &str) -> Result<Arc<Mutex<Option<Job>>>> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
             .filter(|j| j.id == id)
-            .context("导出任务已结束")?;
+            .map(|j| j.job.clone())
+            .context("导出任务已结束")
+    }
+    pub fn push_shared(&self, id: &str, frame: usize) -> Result<()> {
+        let job = self.job(id)?;
+        let mut lock = job.lock().unwrap();
+        let j = lock.as_mut().context("导出任务已结束")?;
         ensure!(
-            !bytes.is_empty()
+            frame == j.frames && frame < j.expected,
+            "帧顺序错误，请重新导出"
+        );
+        let shared = j.shared.as_ref().context("未分配共享帧")?;
+        shared
+            .write(j.child.stdin.as_mut().context("编码器已关闭")?, frame)
+            .context("FFmpeg 写入失败，请检查磁盘空间和编码器")?;
+        j.frames += 1;
+        Ok(())
+    }
+    fn push(&self, id: &str, bytes: &[u8], first: usize, count: usize) -> Result<()> {
+        let job = self.job(id)?;
+        let mut lock = job.lock().unwrap();
+        let j = lock.as_mut().context("导出任务已结束")?;
+        ensure!(
+            first == j.frames
+                && !bytes.is_empty()
                 && count != 0
                 && count <= j.expected - j.frames
                 && (j.frame_bytes == 0 || bytes.len() == j.frame_bytes * count),
-            "帧数据不完整"
+            "视频帧顺序错误或数据不完整，请重新导出"
         );
         j.child
             .stdin
             .as_mut()
             .context("编码器已关闭")?
-            .write_all(bytes)?;
+            .write_all(bytes)
+            .context("FFmpeg 写入失败，请检查磁盘空间和编码器")?;
         j.frames += count;
         Ok(())
     }
     pub fn finish(&self, id: &str) -> Result<Value> {
-        let mut slot = self.0.lock().unwrap();
-        let mut j = slot.take_if(|j| j.id == id).context("导出任务已结束")?;
-        drop(slot);
+        let job = self.job(id)?;
+        let mut j = job.lock().unwrap().take().context("导出任务已结束")?;
+        let result = self.finalize(id, &mut j);
+        self.cancel(Some(id));
+        result
+    }
+    fn finalize(&self, id: &str, j: &mut Job) -> Result<Value> {
         ensure!(j.frames == j.expected, "帧数不匹配，已放弃写入");
         drop(j.child.stdin.take());
         let now = Instant::now();
@@ -381,17 +430,56 @@ impl Exports {
             "编码失败 {error}"
         );
         let size = j.tmp.metadata()?.len();
-        fs::rename(&j.tmp, &j.out)?;
+        // Cancel and publication are serialized. A canceled or replaced job
+        // can never publish, even if FFmpeg already exited successfully.
+        let mut slot = self.0.lock().unwrap();
+        ensure!(slot.as_ref().is_some_and(|s| s.id == id), "已取消导出");
+        fs::rename(&j.tmp, &j.out).with_context(|| {
+            format!(
+                "无法保存 {}，请关闭占用该文件的程序并检查目录权限",
+                j.out.display()
+            )
+        })?;
+        *slot = None;
         Ok(
             json!({"ok":true,"outputPath":j.out,"bytes":size,"frames":j.frames,"elapsedSec":j.start.elapsed().as_secs_f64()}),
         )
     }
     pub fn cancel(&self, id: Option<&str>) {
-        self.0
+        let active = self
+            .0
             .lock()
             .unwrap()
             .take_if(|j| id.is_none_or(|i| i == j.id));
+        drop(active);
     }
+}
+#[tauri::command]
+pub async fn share_frames(
+    window: tauri::WebviewWindow,
+    exports: tauri::State<'_, Exports>,
+    job_id: String,
+) -> Result<(), String> {
+    let job = exports.job(&job_id).map_err(|e| e.to_string())?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    window
+        .with_webview(move |view| {
+            let result = (|| -> Result<()> {
+                let mut lock = job
+                    .try_lock()
+                    .map_err(|_| anyhow::anyhow!("正在写入视频"))?;
+                let j = lock.as_mut().context("导出任务已结束")?;
+                ensure!(j.frames == 0 && j.shared.is_none(), "已开始传输");
+                j.shared = Some(crate::shared::Frames::post(view, &job_id, j.frame_bytes)?);
+                Ok(())
+            })();
+            let _ = tx.send(result.map_err(|e| e.to_string()));
+        })
+        .map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(3)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 pub async fn frames(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
@@ -408,12 +496,13 @@ pub async fn frames(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> 
             .to_owned()
     };
     let id = header("x-job");
+    let first = header("x-first").parse().map_err(|_| "缺少首帧编号")?;
     let count = header("x-frames").parse().unwrap_or(0);
     let data = data.clone();
     tauri::async_runtime::spawn_blocking(move || {
         app.state::<Exports>()
-            .push(&id, &data, count)
-            .map_err(|e| e.to_string())
+            .push(&id, &data, first, count)
+            .map_err(|e| format!("{e:#}"))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -434,7 +523,18 @@ mod tests {
             smoke_group: false,
         };
         let wav = paths.data.join("data-cache/unpacked/voices/test.wav");
-        crate::atomic(&wav, b"test")?;
+        fs::create_dir_all(wav.parent().unwrap())?;
+        let mut writer = hound::WavWriter::create(
+            &wav,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 44100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )?;
+        writer.write_sample(0i16)?;
+        writer.finalize()?;
         let out = paths.output.join("test.mp4");
         crate::atomic(&out, b"previous")?;
         let exports = Exports::default();
@@ -445,13 +545,20 @@ mod tests {
             format: "mp4".into(),
             audio_path: wav.clone(),
             output_path: out.clone(),
-            duration_sec: 1.,
+            total_frames: 30,
             hardware: false,
             encoded_color: None,
         };
         let info = exports.start(&paths, opts())?;
         let job = crate::text(&info, "jobId");
-        assert!(exports.push(job, &[0; 5], 1).is_err());
+        assert!(exports.start(&paths, opts()).is_err());
+        exports.cancel(Some("stale"));
+        assert!(exports.active());
+        assert!(exports.push_shared(job, 0).is_err());
+        assert!(exports.push_shared(job, 1).is_err());
+        assert!(exports.push(job, &[], 0, 0).is_err());
+        assert!(exports.push(job, &[0; 5], 0, 1).is_err());
+        assert!(exports.push(job, &[0; 64 * 64 * 4], 1, 1).is_err());
         exports.cancel(Some(job));
         assert_eq!(fs::read(&out)?, b"previous");
         assert_eq!(fs::read_dir(&paths.output)?.count(), 1);
@@ -459,6 +566,74 @@ mod tests {
         assert!(exports.finish(crate::text(&info, "jobId")).is_err());
         assert_eq!(fs::read(&out)?, b"previous");
         assert_eq!(fs::read_dir(&paths.output)?.count(), 1);
+
+        // Pause at the exact point where finish owns the job. An old
+        // finisher must not publish after cancel, or cancel a newer job.
+        let info = exports.start(&paths, opts())?;
+        let id = crate::text(&info, "jobId");
+        exports.push(id, &vec![0; 64 * 64 * 4 * 30], 0, 30)?;
+        assert!(exports.push(id, &[0; 64 * 64 * 4], 30, 1).is_err());
+        let mut finishing = exports.job(id)?.lock().unwrap().take().unwrap();
+        drop(finishing.child.stdin.take());
+        assert!(finishing.child.wait()?.success());
+        assert!(exports.active());
+        exports.cancel(Some(id));
+        let next = exports.start(&paths, opts())?;
+        assert!(exports.finalize(id, &mut finishing).is_err());
+        assert!(exports.active());
+        exports.cancel(Some(crate::text(&next, "jobId")));
+        drop(finishing);
+        assert_eq!(fs::read(&out)?, b"previous");
+        assert_eq!(fs::read_dir(&paths.output)?.count(), 1);
+
+        // For 44.1 kHz and 60 fps each frame covers 735 samples exactly.
+        let mov = paths.output.join("test.mov");
+        let info = exports.start(
+            &paths,
+            Options {
+                output_path: mov.clone(),
+                format: "mov_alpha".into(),
+                total_frames: 31,
+                fps: 60,
+                ..opts()
+            },
+        )?;
+        let id = crate::text(&info, "jobId");
+        exports.push(id, &[0; 64 * 64 * 4], 0, 1)?;
+        assert!(exports.push(id, &[0; 64 * 64 * 4], 0, 1).is_err());
+        exports.push(id, &vec![0; 64 * 64 * 4 * 30], 1, 30)?;
+        exports.finish(id)?;
+        let decoded = Command::new(ffmpeg("").unwrap())
+            .arg("-v")
+            .arg("error")
+            .arg("-i")
+            .arg(mov)
+            .args(["-map", "0:a", "-f", "s16le", "-"])
+            .output()?;
+        assert!(decoded.status.success());
+        assert_eq!(decoded.stdout.len(), 31 * 735 * 2);
+        let probe = ffmpeg("").unwrap().with_file_name("ffprobe.exe");
+        if probe.is_file() {
+            let info = exports.start(
+                &paths,
+                Options {
+                    total_frames: 23,
+                    ..opts()
+                },
+            )?;
+            let id = crate::text(&info, "jobId");
+            exports.push(id, &vec![0; 64 * 64 * 4 * 23], 0, 23)?;
+            exports.finish(id)?;
+            let metadata = Command::new(probe)
+                .args(["-v", "error", "-show_streams", "-of", "json"])
+                .arg(out)
+                .output()?;
+            let streams: Value = serde_json::from_slice(&metadata.stdout)?;
+            let audio = &streams["streams"][1];
+            assert_eq!(audio["start_pts"], 0);
+            assert_eq!(audio["time_base"], "1/44100");
+            assert_eq!(audio["duration_ts"], 23 * 1470);
+        }
         Ok(())
     }
 }

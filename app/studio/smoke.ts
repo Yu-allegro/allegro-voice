@@ -1,7 +1,7 @@
 import type { CatalogData, VoiceGroup } from './lib/types'
 import type { StageVisualState } from './stage/VoiceStageEngine'
 import type { usePlayer } from './player'
-import { invoke, render, join, ext, type Info, call } from './native'
+import { invoke, render, join, ext, type Info, call, prepare } from './native'
 // Store only block averages so the external decoder can compare the first frame
 // with the WebGL preview without shipping screenshots or any test fixtures.
 function reference(canvas: HTMLCanvasElement) {
@@ -32,9 +32,11 @@ export async function test(
     ok: true,
     readyMs: Math.round(performance.now()),
     groups: cat.birthdayGroups.length + cat.otherGroups.length,
+    bundles: cat.status.bundleCount,
+    softwareRendering: info.softwareRendering,
   }
   if (!document.querySelector('.studio .stage')) throw Error('Vue did not mount')
-  if ((info.smokeImport || info.smokeGroup || info.smokeColor) && !cat.status.ready)
+  if ((info.smokeImport || info.smokeGroup || info.smokeColor || info.smokeBench || info.smokeStress) && !cat.status.ready)
     throw Error('No test library available')
   if (!cat.status.ready) return invoke('smoke_result', { report })
   const all = [...cat.birthdayGroups, ...cat.otherGroups]
@@ -54,13 +56,73 @@ export async function test(
   if (!p || !engine || !p.motionUrl || !p.expressionUrl)
     throw Error(document.querySelector('.toast')?.textContent || 'Missing stage assets')
   await player.toggle()
-  await new Promise((resolve) => setTimeout(resolve, 450))
+  const playbackDeadline = performance.now() + 5000
+  while (player.audio.currentTime < 0.35 && !player.audio.ended && performance.now() < playbackDeadline)
+    await new Promise((resolve) => setTimeout(resolve, 50))
   player.stop()
   const played = player.audio.currentTime
-  if (!played) throw Error('Audio stalled')
+  if (!played) throw Error(`Audio stalled (state ${player.audio.readyState}, paused ${player.audio.paused})`)
   await engine.seekTo(0.75)
   await engine.seekTo(0.1)
   const results = []
+  if (info.smokeStress) {
+    const ids = await call<number[]>('cache', { groupKey: group.key })
+    if (!group.entries.every(e => ids.includes(e.id))) throw Error('Incomplete stress fixture')
+    const start = performance.now()
+    let bytes = 0
+    for (let i = 0; i < 1000; i++) {
+      const entry = await prepare(group.entries[i % group.entries.length].id)
+      await engine.loadEntry(entry)
+      const result = await render(
+        engine, entry, { ...visual(), viewport: { width: 320, height: 180 }, showBubble: false },
+        { format: 'mov_alpha', fps: 30, tail: 0.5 - entry.lipSync.durationSec, hardware: false },
+        join(info.defaultOutputDir, `stress-${i}.mov`), () => false, () => {},
+      )
+      if (result.frames !== 15 || !result.bytes) throw Error(`Incomplete clip ${i}`)
+      bytes += result.bytes
+      if ((i + 1) % 100 === 0) results.push({ count: i + 1, ms: performance.now() - start, bytes })
+    }
+    return invoke('smoke_result', { report: { ...report, id, results } })
+  }
+  if (info.smokeBench) {
+    const start = performance.now()
+    for (let i = 0; i < 60; i++) await engine.seekTo(((i * 17) % 60) / 10)
+    const seekMs = (performance.now() - start) / 60
+    const original = engine.exportFrames.bind(engine)
+    const referenceBytes = new Uint8Array(640 * 360 * 4 * 30)
+    for (const [name, width, height] of [
+      ['first', 640, 360], ['repeat', 640, 360], ['uhd', 3840, 2160], ['binary', 640, 360],
+    ] as const) {
+      let sendMs = 0, bytes = 0, differences = 0, maxDelta = 0
+      engine.exportFrames = (opts) => original({
+        ...opts,
+        async onBatch(data, n) {
+          if (name === 'first') referenceBytes.set(data, bytes)
+          else if (name !== 'uhd') {
+            for (let i = 0; i < data.length; i++) {
+              const delta = Math.abs(data[i] - referenceBytes[bytes + i])
+              if (!delta) continue
+              differences++
+              maxDelta = Math.max(maxDelta, delta)
+            }
+          }
+          const t = performance.now()
+          await opts.onBatch(data, n)
+          sendMs += performance.now() - t
+          bytes += data.byteLength
+        },
+      })
+      const t = performance.now()
+      const result = await render(
+        engine, p, { ...visual(), viewport: { width, height }, showBubble: false },
+        { format: 'mov_alpha', fps: 60, tail: 0.5 - p.lipSync.durationSec, hardware: false, binaryOnly: name === 'binary' },
+        join(info.defaultOutputDir, name + '.mov'), () => false, () => {},
+      )
+      results.push({ name, ms: performance.now() - t, sendMs, bytes, frames: result.frames, shared: result.shared, differences, maxDelta })
+      if (info.softwareRendering && differences) throw Error(`${name}: ${differences} RGBA bytes changed`)
+    }
+    return invoke('smoke_result', { report: { ...report, id, seekMs, results } })
+  }
   if (info.smokeColor) {
     const state = {
       ...visual(),
@@ -70,8 +132,7 @@ export async function test(
       showBubble: true,
       bubbleText: p.entry.serif,
     }
-    // The model's pose may differ slightly after restarting motions. Sample
-    // each run's actual first draw synchronously, just before encoding it.
+    // Sample each run's first draw synchronously, just before encoding it.
     const rgb: number[][] = []
     const step = engine.stepAt
     for (const [name, hardware, fast] of [

@@ -63,9 +63,23 @@ impl Paths {
 }
 fn dispatch(app: &tauri::AppHandle, op: &str, args: Value) -> Result<Value> {
     let paths = app.state::<Paths>();
-    let cfg = paths.load().map_err(anyhow::Error::msg)?;
     let exports = app.state::<export::Exports>();
     match op {
+        "shared" => {
+            exports.push_shared(
+                text(&args, "jobId"),
+                args["frame"].as_u64().context("缺少帧编号")? as usize,
+            )?;
+            return Ok(Value::Null);
+        }
+        "checkpoint" => {
+            crate::atomic(
+                &paths.data.join("batch.json"),
+                &serde_json::to_vec(&args["checkpoint"])?,
+            )
+            .context("无法保存批量导出进度，请检查应用数据目录的可用空间和权限")?;
+            return Ok(Value::Null);
+        }
         "start" => return exports.start(&paths, serde_json::from_value(args)?),
         "finish" => return exports.finish(text(&args, "jobId")),
         "cancel" => {
@@ -74,6 +88,7 @@ fn dispatch(app: &tauri::AppHandle, op: &str, args: Value) -> Result<Value> {
         }
         _ => {}
     }
+    let cfg = paths.load().map_err(anyhow::Error::msg)?;
     let backend = app.state::<Backend>();
     let mode = if op == "sync" {
         text(&args, "mode")
@@ -81,7 +96,9 @@ fn dispatch(app: &tauri::AppHandle, op: &str, args: Value) -> Result<Value> {
         "resume"
     };
     let dir = paths.data.join("data-cache");
-    let current = backend.0.lock().unwrap().clone();
+    // Serialize loads so a concurrent cache miss cannot publish a stale catalog.
+    let mut slot = backend.0.lock().unwrap();
+    let current = slot.clone();
     let lib = if op == "import" {
         ensure!(
             current.as_ref().is_none_or(|l| l.groups().next().is_none()),
@@ -94,18 +111,19 @@ fn dispatch(app: &tauri::AppHandle, op: &str, args: Value) -> Result<Value> {
             .find(|p| p.join("master").is_dir())
             .context("找不到旧版资源目录")?;
         let new = Arc::new(crate::library::import_resources(&path, &dir)?);
-        *backend.0.lock().unwrap() = Some(new.clone());
+        *slot = Some(new.clone());
         new
     } else {
         match current {
             Some(l) if op != "sync" && op != "reload" => l,
             _ => {
                 let new = Arc::new(Library::load(&dir, &cfg.local_server_dir, mode)?);
-                *backend.0.lock().unwrap() = Some(new.clone());
+                *slot = Some(new.clone());
                 new
             }
         }
     };
+    drop(slot);
     match op {
         "catalog" | "import" | "sync" | "reload" => {
             let mut cat = lib.catalog.clone();

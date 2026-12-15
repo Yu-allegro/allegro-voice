@@ -1,7 +1,25 @@
 import { expect, it } from 'vitest';
-import { previewTime } from './timeline';
+import { frameCount, previewTime } from './timeline';
 
 const audio = { currentTime: 2.6, paused: false, ended: false, seeking: false };
+
+it('covers every last sample at both export rates without adding a frame on an exact boundary', () => {
+  for (const fps of [30, 60]) {
+    for (const rate of [22050, 44100, 48000]) {
+      for (let n = 0; n < 10000; n++) {
+        const samples = 50000 + n;
+        const frames = frameCount(samples / rate, 0, fps);
+        if ((frames - 1) * rate >= samples * fps || frames * rate < samples * fps)
+          throw Error(`Incorrect end frame at ${samples}/${rate} and ${fps} fps`);
+      }
+      for (const tail of [0, 0.5, 5, 60]) {
+        expect(frameCount(1.1, tail, fps)).toBe(11 * fps / 10 + tail * fps);
+      }
+    }
+  }
+  expect(frameCount(0.01, 0, 60)).toBe(30);
+  expect(() => frameCount(NaN, 0, 60)).toThrow();
+});
 
 it('uses the actual voice clock after seeking', () => {
   expect(previewTime(2.5, 0.02, 12, 7, audio)).toBe(2.6);

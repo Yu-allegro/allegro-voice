@@ -515,13 +515,13 @@ pub fn prepare(lib: &Library, e: &V, costume: &str) -> Result<V> {
     let lip = audio(lib, text(e, "voiceBundleName"), &f.cue, &wav)?;
     let bg = background(lib, &root);
     if !fallback {
-        atomic(
-            &f.ready,
-            &serde_json::to_vec(&json!({
-                "v":2, "motion":requested, "expression":expression, "voiceBundle":e["voiceBundleName"],
-                "cue":f.cue, "motionRel":body, "exprRel":face, "bgRel":bg
-            }))?,
-        )?;
+        let marker = serde_json::to_vec(&json!({
+            "v":2, "motion":requested, "expression":expression, "voiceBundle":e["voiceBundleName"],
+            "cue":f.cue, "motionRel":body, "exprRel":face, "bgRel":bg
+        }))?;
+        if fs::read(&f.ready).ok().as_ref() != Some(&marker) {
+            atomic(&f.ready, &marker)?;
+        }
     }
     Ok(json!({
         "entry":e, "modelBundle":f.model, "modelUrl":url(&format!("{}/model.model3.json",f.folder)),
@@ -533,6 +533,30 @@ pub fn prepare(lib: &Library, e: &V, costume: &str) -> Result<V> {
 #[cfg(test)]
 mod motion_tests {
     use super::*;
+    #[test]
+    #[ignore = "requires a disposable Studio cache containing voices 7441-7461"]
+    fn cached_batch() -> Result<()> {
+        let dir = PathBuf::from(
+            std::env::var_os("ALLEGRO_TEST_FIXTURE").context("missing test directory")?,
+        );
+        let start = std::time::Instant::now();
+        let lib = Library::load(&dir.join("data-cache"), "", "resume")?;
+        println!("Library: {:?}", start.elapsed());
+        for id in 7441..=7461 {
+            assert!(cached(&lib, lib.entry(id)?), "missing cached voice {id}");
+        }
+        let start = std::time::Instant::now();
+        for i in 0..1000 {
+            let e = lib.entry(7441 + i % 21)?;
+            let p = prepare(&lib, e, "")?;
+            assert!(p["motionWarning"].is_null());
+            assert!(p["motionUrl"].is_string() && p["expressionUrl"].is_string());
+            assert_eq!(p["entry"]["id"], e["id"]);
+        }
+        println!("1,000 cached preparations: {:?}", start.elapsed());
+        Ok(())
+    }
+
     #[test]
     fn legacy_marker_or_idle_is_not_proof_of_complete_motion() -> Result<()> {
         let dir = tempfile::tempdir()?;

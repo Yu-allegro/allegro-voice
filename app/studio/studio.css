@@ -552,6 +552,7 @@ main {
   inset: 0;
   opacity: 0;
   cursor: pointer;
+  touch-action: none;
   width: 100%;
   margin: 0;
 }
@@ -697,7 +698,8 @@ time {
   padding: 8px 12px;
   flex: 0 0 auto;
 }
-.actions.working .border {
+.actions.working .border,
+.actions .resume {
   flex: 1;
 }
 .actions .primary {

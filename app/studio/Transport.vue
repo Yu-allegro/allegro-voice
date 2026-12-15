@@ -26,7 +26,10 @@ const levels = computed(() => {
     return Math.max(0.04, ...a.slice(Math.floor(i * scale), Math.ceil((i + 1) * scale)))
   })
 })
-const clock = (t: number) => `${Math.floor(t / 60)}:${(t % 60).toFixed(2).padStart(5, '0')}`
+function clock(t: number) {
+  const ticks = Math.round(t * 100)
+  return `${Math.floor(ticks / 6000)}:${((ticks % 6000) / 100).toFixed(2).padStart(5, '0')}`
+}
 </script>
 <template>
   <div class="transport">
@@ -40,12 +43,14 @@ const clock = (t: number) => `${Math.floor(t / 60)}:${(t % 60).toFixed(2).padSta
       <i
         v-for="(v, i) in levels"
         :key="i"
+        v-memo="[v, i / levels.length <= time / total]"
         :style="{ height: Math.max(2, v * 30) + 'px' }"
         :class="{ past: i / levels.length <= time / total }"
       />
       <input
         type="range"
         aria-label="播放位置"
+        :aria-valuetext="clock(time)"
         :disabled="disabled"
         :value="time"
         min="0"
