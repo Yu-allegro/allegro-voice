@@ -6,7 +6,7 @@ export type ExportResolution = '1080p' | '1440p' | '4k' | 'portrait' | 'birthday
 export interface BackendConnection { baseUrl: string; token: string; pid: number; }
 
 export interface AppInfo {
-  platform: 'electron';
+  platform: 'electron' | 'tauri';
   shellVersion: string;
   webVersion: string;
   otaActive: boolean;
@@ -111,6 +111,7 @@ export interface PreparedEntry {
   modelBundle: string;
   modelUrl: string;
   motionUrl: string | null;
+  motionWarning?: string | null;
   expressionUrl: string | null;
   voiceUrl: string;
   voicePath: string;

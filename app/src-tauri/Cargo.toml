@@ -1,0 +1,36 @@
+[package]
+name = "allegro-voice-preview"
+version = "2.0.0-rc.1"
+edition = "2021"
+publish = false
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+tauri = { version = "2", features = ["custom-protocol"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+getrandom = "0.4"
+rfd = { version = "0.18", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_System_JobObjects", "Win32_Security", "Win32_Foundation", "Win32_System_Threading"] }
+
+semver = "1"
+anyhow = "1"
+regex = "1"
+percent-encoding = "2"
+sha1 = "0.10"
+sha2 = "0.10"
+aes = "0.8"
+cbc = { version="0.1", features=["alloc"] }
+rmp-serde = "1"
+reqwest = { version="0.13", default-features=false, features=["blocking", "native-tls", "gzip", "json", "cookies"] }
+unity-rs-core = "=0.7.1"
+cridecoder = "=0.3.9"
+hound = "3.5"
+tempfile = "3"
+
+[profile.release]
+strip = true
+opt-level = "s"

@@ -1,0 +1,14 @@
+{
+  "productName": "Allegro Voice Studio",
+  "identifier": "com.allegro.voice.studio",
+  "build": { "frontendDist": "../dist-studio" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [{
+      "title": "Allegro Voice Studio",
+      "width": 1440, "height": 920, "minWidth": 1040, "minHeight": 700,
+      "center": true, "dragDropEnabled": false
+    }]
+  },
+  "bundle": { "active": false, "icon": ["../build/icon.ico"] }
+}

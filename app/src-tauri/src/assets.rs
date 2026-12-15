@@ -1,0 +1,603 @@
+use crate::{atomic, library::Library, num, read_json, text};
+use anyhow::{ensure, Context, Result};
+use serde_json::{json, Value as V};
+use sha1::{Digest, Sha1};
+use std::{
+    fs,
+    io::Cursor,
+    path::{Path, PathBuf},
+};
+use unity_rs_core::{
+    image_export::{encode_rgba_image, ImageFormat, ImageRowOrder},
+    live2d_motion::CubismMotionTargetNames as Targets,
+    loader::AssetLoadOptions,
+    source::Region,
+    studio::{Studio, StudioObject},
+};
+fn hash(s: &str) -> String {
+    format!("{:x}", Sha1::digest(s))[..12].into()
+}
+fn filename(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+fn url(rel: &str) -> String {
+    format!("http://voice.localhost/{rel}")
+}
+fn png(o: &StudioObject) -> Result<Vec<u8>> {
+    let image = o.decode_texture_mip(0, Default::default())?;
+    Ok(encode_rgba_image(
+        &image,
+        ImageFormat::Png,
+        ImageRowOrder::UnityDecoded,
+        &Default::default(),
+    )?)
+}
+fn bundle(lib: &Library, name: &str) -> Result<Studio> {
+    let mut bytes = lib.bundle(name)?;
+    if bytes.starts_with(&[16, 0, 0, 0]) {
+        bytes.drain(..4);
+        for (i, b) in bytes.iter_mut().take(128).enumerate() {
+            if i % 8 < 5 {
+                *b ^= 255
+            }
+        }
+    }
+    Ok(Studio::open_region_with_options(
+        name,
+        Region::from_bytes(bytes),
+        AssetLoadOptions {
+            unity_version_override: Some("2022.3.62f2".parse()?),
+            ..Default::default()
+        },
+    )?)
+}
+fn targets(bytes: &[u8]) -> Result<Targets> {
+    ensure!(
+        bytes.starts_with(b"MOC3") && bytes.len() >= 704,
+        "无效的模型"
+    );
+    let int = |i: usize| -> Result<usize> {
+        let val = bytes.get(i..i + 4).context("无效的模型偏移")?.try_into()?;
+        Ok(if bytes[5] == 0 {
+            u32::from_le_bytes(val)
+        } else {
+            u32::from_be_bytes(val)
+        } as usize)
+    };
+    let table = (0..160)
+        .map(|i| int(64 + i * 4))
+        .collect::<Result<Vec<_>>>()?;
+    let ids = |slot: usize, count: usize, prefix: &str| -> Vec<String> {
+        if count == 0 {
+            return vec![];
+        }
+        for &off in std::iter::once(&table[slot]).chain(&table) {
+            let Some(buf) = bytes.get(off..off + count * 64) else {
+                continue;
+            };
+            let name = |line: &[u8]| {
+                String::from_utf8_lossy(line.split(|b| *b == 0).next().unwrap_or_default())
+                    .into_owned()
+            };
+            if !buf.chunks_exact(64).take(8).all(|s| {
+                let n = name(s);
+                !n.is_empty() && n.bytes().all(|c| (32..127).contains(&c))
+            }) {
+                continue;
+            }
+            let names = buf.chunks_exact(64).map(name).collect::<Vec<_>>();
+            if off == table[slot] || names.iter().any(|n| n.starts_with(prefix)) {
+                return names;
+            }
+        }
+        vec![]
+    };
+    let parameters = ids(50, int(table[0] + 20)?, "Param");
+    ensure!(!parameters.is_empty(), "模型缺少参数");
+    Ok(Targets {
+        parameters,
+        parts: ids(3, int(table[0])?, "Part"),
+    })
+}
+fn motion(o: &StudioObject, t: &Targets, out: &Path) -> Result<()> {
+    let clip = o.read_cubism_clip_motion(t, Default::default())?;
+    ensure!(!clip.curves.is_empty(), "动作缺少曲线");
+    let mut data = vec![];
+    clip.write_motion3_json(false, &mut data, 32 << 20)?;
+    atomic(out, &data)
+}
+fn model(lib: &Library, name: &str, dir: &Path) -> Result<Targets> {
+    let moc = dir.join("model.moc3");
+    let config = dir.join("model.model3.json");
+    if moc.is_file() && config.is_file() {
+        return targets(&fs::read(moc)?);
+    }
+    let studio = bundle(lib, name)?;
+    let mut refs = json!({"Moc":"model.moc3"});
+    let mut textures = vec![];
+    let mut groups = V::Null;
+    let mut t = None;
+    for o in studio.objects() {
+        let label = format!(
+            "{} {}",
+            o.name().unwrap_or_default(),
+            o.container().unwrap_or_default()
+        )
+        .to_lowercase();
+        match o.class_id() {
+            49 if label.contains(".moc3") => {
+                let data = o.read_text_bytes(64 << 20)?;
+                t = Some(targets(&data)?);
+                atomic(&moc, &data)?
+            }
+            49 if label.contains("physics3") => {
+                atomic(
+                    &dir.join("model.physics3.json"),
+                    &o.read_text_bytes(16 << 20)?,
+                )?;
+                refs["Physics"] = json!("model.physics3.json")
+            }
+            49 if label.contains("model3") => {
+                if let Ok(mut data) = serde_json::from_slice::<V>(&o.read_text_bytes(8 << 20)?) {
+                    groups = data["Groups"].take()
+                }
+            }
+            28 => {
+                let file = format!("textures/{}.png", filename(o.name().unwrap_or("texture")));
+                atomic(&dir.join(&file), &png(&o)?)?;
+                textures.push(file)
+            }
+            _ => {}
+        }
+    }
+    let t = t.context("模型缺少 moc3")?;
+    ensure!(!textures.is_empty(), "缺少模型纹理");
+    textures.sort_by_key(|s| {
+        (
+            s.split("texture_")
+                .nth(1)
+                .and_then(|v| v.split('.').next()?.parse::<u32>().ok())
+                .unwrap_or(9999),
+            s.clone(),
+        )
+    });
+    refs["Textures"] = json!(textures);
+    if groups.as_array().is_none_or(Vec::is_empty) {
+        groups = json!([{"Target":"Parameter","Name":"EyeBlink","Ids":["ParamEyeLOpen","ParamEyeROpen"]},{"Target":"Parameter","Name":"LipSync","Ids":["ParamMouthOpenY"]}])
+    }
+    for o in studio.objects().filter(|o| o.class_id() == 74) {
+        if let Some(n) = o.name() {
+            let _ = motion(
+                &o,
+                &t,
+                &dir.join(format!(
+                    "clips/{}.motion3.json",
+                    filename(&n.to_lowercase())
+                )),
+            );
+        }
+    }
+    atomic(
+        &dir.join("targets.json"),
+        &serde_json::to_vec(&json!({"parameters":t.parameters,"parts":t.parts}))?,
+    )?;
+    atomic(
+        &config,
+        &serde_json::to_vec(&json!({"Version":3,"FileReferences":refs,"Groups":groups}))?,
+    )?;
+    Ok(t)
+}
+fn lipsync(data: &[u8]) -> Result<V> {
+    let mut wav = hound::WavReader::new(Cursor::new(data))?;
+    let spec = wav.spec();
+    let rate = spec.sample_rate as usize;
+    let channels = spec.channels as usize;
+    ensure!(rate > 0 && channels > 0, "音频参数无效");
+    let scale = 2f64.powi(spec.bits_per_sample as i32 - 1) * channels as f64;
+    let samples = wav.samples::<i32>().collect::<Result<Vec<_>, _>>()?;
+    let mono = samples
+        .chunks_exact(channels)
+        .map(|s| s.iter().map(|v| *v as f64).sum::<f64>() / scale)
+        .collect::<Vec<_>>();
+    let mut smoothed = 0.;
+    let mut levels = vec![];
+    for i in 0..(mono.len() * 60).div_ceil(rate) {
+        let part = &mono[i * rate / 60..mono.len().min((i + 1) * rate / 60)];
+        let rms = (part.iter().map(|x| x * x).sum::<f64>() / part.len().max(1) as f64).sqrt();
+        let goal = ((rms - 0.012) * 4.2).clamp(0., 1.);
+        smoothed += (goal - smoothed) * if goal > smoothed { 0.58 } else { 0.34 };
+        levels.push((smoothed * 10000.).round() / 10000.)
+    }
+    Ok(json!({"fps":60,"durationSec":mono.len() as f64/rate as f64,"rms":levels}))
+}
+fn audio(lib: &Library, key: &str, cue: &str, path: &Path) -> Result<V> {
+    let lip = path.with_extension("lipsync.json");
+    if path.is_file() {
+        if let Ok(data) = read_json(&lip) {
+            return Ok(data);
+        }
+    }
+    let mut slot = lib.audio.lock().unwrap();
+    if slot.as_ref().is_none_or(|v| v.0 != key) {
+        let studio = bundle(lib, key)?;
+        let obj = studio
+            .objects()
+            .find(|o| {
+                o.class_id() == 49
+                    && [o.name(), o.container()]
+                        .into_iter()
+                        .flatten()
+                        .any(|s| s.to_lowercase().contains(".acb"))
+            })
+            .context("未找到语音轨道")?;
+        let raw = obj.read_text_bytes(256 << 20)?;
+        let tracks =
+            cridecoder::acb::decode_acb_to_wav_to_memory_parallel(Cursor::new(raw), None, None, 4)?;
+        *slot = Some((key.into(), tracks))
+    }
+    let tracks = &slot.as_ref().unwrap().1;
+    let track = tracks
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(cue))
+        .or_else(|| {
+            tracks
+                .iter()
+                .find(|t| t.name.to_lowercase().contains(&cue.to_lowercase()))
+        })
+        .or_else(|| {
+            if tracks.len() == 1 {
+                tracks.first()
+            } else {
+                None
+            }
+        })
+        .context("找不到对应的语音")?;
+    let data = lipsync(&track.data)?;
+    atomic(path, &track.data)?;
+    atomic(&lip, &serde_json::to_vec(&data)?)?;
+    Ok(data)
+}
+struct Files {
+    model: String,
+    folder: String,
+    wav: String,
+    cue: String,
+    ready: PathBuf,
+}
+fn files(root: &Path, e: &V, costume: &str) -> Files {
+    let model = if costume.is_empty() {
+        text(e, "modelBundleName")
+    } else {
+        costume
+    };
+    let id = num(e, "id");
+    let key = hash(model);
+    let folder = format!(
+        "models/{}_{key}",
+        filename(model.rsplit('/').next().unwrap_or_default())
+    );
+    let mut cue = text(e, "voice").to_owned();
+    if cue.is_empty() {
+        cue = format!("cue_{id}")
+    };
+    let voice = hash(&format!("{}|{cue}", text(e, "voiceBundleName")));
+    Files {
+        model: model.to_owned(),
+        folder,
+        wav: format!("voices/{voice}/{}.wav", filename(&cue)),
+        cue,
+        ready: root.join(format!("entries/{id}_{key}.ready")),
+    }
+}
+fn candidates<'a>(e: &'a V, f: &'a Files) -> Vec<&'a str> {
+    std::iter::once(text(e, "motionBundleName"))
+        .chain(
+            e["motionBundleFallbacks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(V::as_str),
+        )
+        .chain(std::iter::once(f.model.as_str()))
+        .filter(|key| !key.is_empty())
+        .collect()
+}
+
+fn clip_path(f: &Files, key: &str, kind: &str, name: &str) -> String {
+    let key_hash = hash(&format!("{}|{}", key, hash(&f.model)));
+    format!("motions/{key_hash}/{kind}_{name}.motion3.json")
+}
+
+fn valid_clip(path: &Path) -> bool {
+    let Ok(data) = read_json(path) else {
+        return false;
+    };
+    data["Meta"]["Duration"].as_f64().is_some_and(|n| n > 0.)
+        && data["Curves"].as_array().is_some_and(|curves| {
+            !curves.is_empty()
+                && curves.iter().all(|c| {
+                    !text(c, "Id").is_empty()
+                        && c["Segments"].as_array().is_some_and(|s| s.len() >= 2)
+                })
+        })
+}
+
+// Reconstruct paths from the current catalog. A legacy .ready file can be just
+// "1", and early Studio builds also wrote it when both clips were missing.
+fn cached_clip(root: &Path, f: &Files, keys: &[&str], kind: &str, name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    let name = filename(&name.to_lowercase());
+    std::iter::once(format!("{}/clips/{name}.motion3.json", f.folder))
+        .chain(keys.iter().map(|key| clip_path(f, key, kind, &name)))
+        .find(|rel| valid_clip(&root.join(rel)))
+}
+
+fn complete(root: &Path, e: &V, f: &Files) -> bool {
+    let keys = candidates(e, f);
+    f.ready.is_file()
+        && root.join(&f.wav).is_file()
+        && root.join(&f.wav).with_extension("lipsync.json").is_file()
+        && root.join(&f.folder).join("model.model3.json").is_file()
+        && root.join(&f.folder).join("model.moc3").is_file()
+        && cached_clip(root, f, &keys, "body", text(e, "motion")).is_some()
+        && (text(e, "expression").is_empty()
+            || cached_clip(root, f, &keys, "face", text(e, "expression")).is_some())
+}
+
+pub fn cached(lib: &Library, e: &V) -> bool {
+    let root = lib.dir.join("unpacked");
+    complete(&root, e, &files(&root, e, ""))
+}
+
+fn clip_rank(o: &StudioObject, name: &str) -> Option<u8> {
+    let a = o.name().unwrap_or_default().trim().to_lowercase();
+    let b = Path::new(o.container().unwrap_or_default())
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    if a == name {
+        Some(0)
+    } else if b == name {
+        Some(1)
+    } else if a.ends_with(&name) || b.ends_with(&name) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn idle_names(requested: &str) -> impl Iterator<Item = String> + '_ {
+    let family = requested.split_once('-').map_or("w", |(prefix, _)| prefix);
+    [
+        "normal01-pose",
+        "normal-pose01",
+        "normal01-idle",
+        "normal-idle01",
+        "normal01-nod",
+        "normal-nod01",
+    ]
+    .into_iter()
+    .map(move |suffix| format!("{family}-{suffix}"))
+}
+
+fn background(lib: &Library, root: &Path) -> Option<String> {
+    for n in [
+        "area/common_bg",
+        "worldmap/background/area1",
+        "character_archive/bg_area_small",
+    ] {
+        let rel = format!(
+            "backgrounds/{}_{}.png",
+            n.rsplit('/').next()?,
+            &hash(n)[..10]
+        );
+        let path = root.join(&rel);
+        if path.is_file() {
+            return Some(rel);
+        }
+        if let Ok(studio) = bundle(lib, n) {
+            let mut candidates = vec![];
+            for o in studio.objects().filter(|o| o.class_id() == 28) {
+                if let Ok(image) = o.decode_texture_mip(0, Default::default()) {
+                    let priority =
+                        matches!(o.name(), Some("bg_area_1" | "bg_area_small_1" | "area1"));
+                    candidates.push(((priority, image.width * image.height), image))
+                }
+            }
+            if let Some((_, image)) = candidates.into_iter().max_by_key(|p| p.0) {
+                let data = encode_rgba_image(
+                    &image,
+                    ImageFormat::Png,
+                    ImageRowOrder::UnityDecoded,
+                    &Default::default(),
+                )
+                .ok()?;
+                atomic(&path, &data).ok()?;
+                return Some(rel);
+            }
+        }
+    }
+    None
+}
+pub fn prepare(lib: &Library, e: &V, costume: &str) -> Result<V> {
+    let _guard = lib.work.lock().unwrap();
+    let root = lib.dir.join("unpacked");
+    let f = files(&root, e, costume);
+    let folder = root.join(&f.folder);
+    let t = model(lib, &f.model, &folder)?;
+    let keys = candidates(e, &f);
+    let mut loaded = std::collections::HashMap::new();
+    let mut errors = vec![];
+    let mut clip = |kind: &str, name: &str| -> Option<String> {
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(rel) = cached_clip(&root, &f, &keys, kind, name) {
+            return Some(rel);
+        }
+        let name = filename(&name.to_lowercase());
+        for &key in &keys {
+            let Some(s) = loaded.entry(key).or_insert_with(|| match bundle(lib, key) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    let reason = match err.downcast_ref::<reqwest::Error>() {
+                        Some(http) if http.is_timeout() => "获取资源超时".into(),
+                        Some(http) if http.status().is_some() => {
+                            format!("资源服务返回 HTTP {}", http.status().unwrap().as_u16())
+                        }
+                        Some(_) => "资源服务连接失败".into(),
+                        None => err.to_string(),
+                    };
+                    errors.push(format!("{key}：{reason}"));
+                    None
+                }
+            }) else {
+                continue;
+            };
+            let obj = s
+                .objects()
+                .filter(|o| o.class_id() == 74)
+                .filter_map(|o| clip_rank(&o, &name).map(|rank| (rank, o)))
+                .min_by_key(|v| v.0);
+            if let Some((_, o)) = obj {
+                let rel = clip_path(&f, key, kind, &name);
+                let path = root.join(&rel);
+                match motion(&o, &t, &path) {
+                    Ok(()) if valid_clip(&path) => return Some(rel),
+                    Ok(()) => errors.push(format!("{name} 的动作曲线无效")),
+                    Err(err) => errors.push(format!("{name}：{err}")),
+                }
+            }
+        }
+        None
+    };
+    let requested = text(e, "motion");
+    let exact = clip("body", requested);
+    let fallback = exact.is_none();
+    let body = exact.or_else(|| idle_names(requested).find_map(|name| clip("body", &name)));
+    let expression = text(e, "expression");
+    let face = clip("face", expression);
+    let detail = || {
+        errors
+            .first()
+            .map(String::as_str)
+            .unwrap_or("资源包中未找到对应片段")
+    };
+    let problem = |kind: &str, name: &str| {
+        format!(
+            "{} · {} 缺少{kind} {name}，请联网重试或同步语音库。{}",
+            num(e, "id"),
+            text(e, "characterName"),
+            detail()
+        )
+    };
+    let body = body.with_context(|| problem("动作", requested))?;
+    ensure!(
+        expression.is_empty() || face.is_some(),
+        "{}",
+        problem("表情", expression)
+    );
+    let warning = fallback.then(|| problem("原动作", requested));
+    let wav = root.join(&f.wav);
+    let lip = audio(lib, text(e, "voiceBundleName"), &f.cue, &wav)?;
+    let bg = background(lib, &root);
+    if !fallback {
+        atomic(
+            &f.ready,
+            &serde_json::to_vec(&json!({
+                "v":2, "motion":requested, "expression":expression, "voiceBundle":e["voiceBundleName"],
+                "cue":f.cue, "motionRel":body, "exprRel":face, "bgRel":bg
+            }))?,
+        )?;
+    }
+    Ok(json!({
+        "entry":e, "modelBundle":f.model, "modelUrl":url(&format!("{}/model.model3.json",f.folder)),
+        "motionUrl":url(&body), "expressionUrl":face.as_deref().map(url), "motionWarning":warning,
+        "voiceUrl":url(&f.wav), "voicePath":wav, "lipSync":lip, "bgUrl":bg.as_deref().map(url)
+    }))
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+    #[test]
+    fn legacy_marker_or_idle_is_not_proof_of_complete_motion() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let e = json!({"id":7451,"modelBundleName":"model","motionBundleName":"primary","motionBundleFallbacks":["older"],"motion":"m-normal14-tilthead","expression":"face_smile_01"});
+        let f = files(root, &e, "");
+        for path in [
+            f.ready.clone(),
+            root.join(&f.wav),
+            root.join(&f.wav).with_extension("lipsync.json"),
+            root.join(&f.folder).join("model.model3.json"),
+            root.join(&f.folder).join("model.moc3"),
+        ] {
+            atomic(&path, b"1")?;
+        }
+        assert!(!complete(root, &e, &f));
+        let data = br#"{"Meta":{"Duration":1},"Curves":[{"Id":"ParamAngleX","Segments":[0,1]}]}"#;
+        let idle = idle_names(text(&e, "motion")).next().unwrap();
+        assert_eq!(idle, "m-normal01-pose");
+        atomic(&root.join(clip_path(&f, "primary", "body", &idle)), data)?;
+        let face = root.join(clip_path(&f, "older", "face", text(&e, "expression")));
+        atomic(&face, data)?;
+        assert!(!complete(root, &e, &f));
+        let body = root.join(clip_path(&f, "primary", "body", text(&e, "motion")));
+        atomic(&body, b"{}")?;
+        assert!(!complete(root, &e, &f));
+        atomic(&body, data)?;
+        assert!(complete(root, &e, &f));
+        atomic(&face, b"broken")?;
+        assert!(!complete(root, &e, &f));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "repairs a disposable public cache with group 7441-7461, may download missing bundles"]
+    fn repair_motion_fixture() -> Result<()> {
+        let dir = PathBuf::from(
+            std::env::var_os("ALLEGRO_REPAIR_FIXTURE").context("missing test directory")?,
+        );
+        let lib = Library::load(&dir.join("data-cache"), "", "resume")?;
+        let missing = || {
+            (7441..=7461)
+                .filter(|id| !cached(&lib, lib.entry(*id).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let before = missing();
+        println!("missing before: {before:?}");
+        let mut failures = vec![];
+        for id in 7441..=7461 {
+            let e = lib.entry(id)?;
+            match prepare(&lib, e, "") {
+                Ok(p) => {
+                    if !p["motionWarning"].is_null()
+                        || !p["motionUrl"].is_string()
+                        || !p["expressionUrl"].is_string()
+                    {
+                        failures.push(format!("{id}: {:?}", p["motionWarning"]));
+                    }
+                }
+                Err(err) => failures.push(format!("{id}: {err:#}")),
+            }
+        }
+        println!("missing after: {:?}", missing());
+        ensure!(failures.is_empty(), "{failures:?}");
+        assert!(missing().is_empty());
+        Ok(())
+    }
+}

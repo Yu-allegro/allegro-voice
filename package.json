@@ -14,6 +14,7 @@
     "build:ota": "node scripts/build-ota.mjs",
     "verify": "node scripts/verify.mjs",
     "verify:fast": "node scripts/verify.mjs --fast",
-    "test": "node scripts/verify.mjs --tests-only"
+    "test": "node scripts/verify.mjs --tests-only",
+    "build:preview": "npm --prefix app run build:studio && node scripts/build-preview.mjs"
   }
 }

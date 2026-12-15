@@ -1,0 +1,4 @@
+{
+  "extends": "./tsconfig.json",
+  "include": ["studio/**/*.ts", "studio/**/*.vue", "src/stage/VoiceStageEngine.ts", "src/lib/types.ts"]
+}

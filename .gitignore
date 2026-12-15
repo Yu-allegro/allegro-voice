@@ -36,3 +36,8 @@ config.json
 Thumbs.db
 .vscode/
 .idea/
+
+# Tauri preview
+app/src-tauri/target/
+app/src-tauri/gen/
+app/dist-studio/

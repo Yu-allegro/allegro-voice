@@ -11,16 +11,19 @@
     "test": "vitest run",
     "electron:dev": "electron .",
     "build:win": "npm run build && electron-builder --win --config electron-builder.yml",
-    "check:ui-copy": "node ../scripts/check-ui-copy.mjs"
+    "check:ui-copy": "node ../scripts/check-ui-copy.mjs",
+    "build:studio": "vue-tsc --noEmit -p tsconfig.studio.json && vite build --config vite.studio.ts"
   },
   "dependencies": {
     "@pixi/assets": "^7.4.3",
     "@sekai-world/pixi-live2d-display-mulmotion": "^0.5.1",
     "adm-zip": "^0.5.16",
     "lucide-react": "^0.511.0",
+    "lucide-vue-next": "^0.511.0",
     "pixi.js": "^7.4.3",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "react-dom": "^19.1.0",
+    "vue": "^3.5.47"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.8",
@@ -33,6 +36,8 @@
     "tailwindcss": "^4.1.8",
     "typescript": "^5.8.3",
     "vite": "^6.3.5",
-    "vitest": "^3.2.4"
+    "vitest": "^3.2.4",
+    "@vitejs/plugin-vue": "^6.1.1",
+    "vue-tsc": "^3.4.1"
   }
 }

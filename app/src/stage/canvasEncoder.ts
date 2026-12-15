@@ -24,6 +24,7 @@ export async function encodeCanvas(
   cancelled: () => boolean,
   send: (bytes: Uint8Array, frames: number) => Promise<void>,
   progress: (frame: number, total: number) => void,
+  transform?: (source: HTMLCanvasElement) => HTMLCanvasElement,
 ) {
   const chunks: EncodedVideoChunk[] = [];
   let failure: DOMException | undefined;
@@ -37,7 +38,7 @@ export async function encodeCanvas(
     for (let f = 0; f < totalFrames; f++) {
       if (cancelled()) return;
       render(f);
-      const frame = new VideoFrame(canvas, { timestamp: time(f), duration: time(f + 1) - time(f), alpha: 'discard' });
+      const frame = new VideoFrame(transform ? transform(canvas) : canvas, { timestamp: time(f), duration: time(f + 1) - time(f), alpha: 'discard' });
       try {
         encoder.encode(frame, { keyFrame: f % (2 * fps) === 0 });
       } finally {

@@ -113,6 +113,7 @@ export class VoiceStageEngine {
   private renderedWithSprites = false;
   private currentMouthOpen = 0;
   private loadSeq = 0;
+  private motionSeq = 0;
   private visualState: StageVisualState = {
     bgPreset: 'archive', customBgDataUrl: null, showBubble: true, bubbleText: '',
     viewport: { width: 1920, height: 1080 }, zoom: 1.2, offsetX: 0, offsetY: 0,
@@ -259,6 +260,7 @@ export class VoiceStageEngine {
   async restartMotionsAtZero(): Promise<void> {
     if (!this.model || !this.currentPrepared) return;
     const model = this.model;
+    const revision = ++this.motionSeq;
     model.stopMotions();
     const internal = model.internalModel as unknown as {
       parallelMotionManager?: Array<{
@@ -278,8 +280,11 @@ export class VoiceStageEngine {
       motionList.push({ group: 'Face', index: 0, priority: MotionPriority.FORCE });
     }
     if (motionList.length > 0) {
-      await model.parallelMotion(motionList);
-      if (this.model !== model) return;
+      const started = await model.parallelMotion(motionList);
+      if (this.model !== model || revision !== this.motionSeq) return;
+      if (motionList.some((_, i) => !started[i])) {
+        throw new Error('Live2D 动作或表情未能启动，请重新加载这条语音');
+      }
       const faceQueue = faceSlotIndex >= 0 ? internal.parallelMotionManager?.[faceSlotIndex]?.queueManager?._motions : undefined;
       if (Array.isArray(faceQueue)) {
         for (const entry of faceQueue) {
@@ -415,6 +420,7 @@ export class VoiceStageEngine {
     width: number; height: number; fps: number; totalFrames: number; lipSync: LipSyncData;
     unpremultiplyAlpha: boolean; onProgress: (frame: number, total: number) => void;
     isCancelled: () => boolean; codec?: VideoEncoderConfig;
+    transform?: (source: HTMLCanvasElement) => HTMLCanvasElement;
     onBatch: (bytes: Uint8Array, frames: number) => Promise<void>;
   }): Promise<void> {
     const { width, height, fps, totalFrames, lipSync, unpremultiplyAlpha, onProgress, isCancelled, onBatch } = opts;
@@ -427,7 +433,7 @@ export class VoiceStageEngine {
       await this.restartMotionsAtZero();
       const dtSec = 1 / fps;
       if (opts.codec) {
-        await encodeCanvas(this.app.view as HTMLCanvasElement, opts.codec, totalFrames, (f) => this.stepAt(f * dtSec, dtSec, lipSync), isCancelled, onBatch, onProgress);
+        await encodeCanvas(this.app.view as HTMLCanvasElement, opts.codec, totalFrames, (f) => this.stepAt(f * dtSec, dtSec, lipSync), isCancelled, onBatch, onProgress, opts.transform);
         return;
       }
       const batchBuf = new Uint8Array(frameBytes * batchSize);

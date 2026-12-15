@@ -14,7 +14,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  build-studio:
+    if: startsWith(github.ref, 'refs/tags/v2.')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: 'app/package-lock.json'
+      - run: npm --prefix app ci
+      - run: npm --prefix app test
+      - name: Build and verify Studio release artifacts
+        shell: pwsh
+        run: |
+          npm run build:preview
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          if (!(Test-Path -LiteralPath "app/release/AllegroVoice-Studio-$version-win-x64.exe")) { throw "Tag and Studio version must match" }
+          cargo test --locked --release --manifest-path app/src-tauri/Cargo.toml
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          # The 1.x updater reads /releases/latest. Studio selects from the full feed.
+          make_latest: 'false'
+          fail_on_unmatched_files: true
+          files: |
+            app/release/AllegroVoice-Studio-*-win-x64.exe
+            app/release/AllegroVoice-2.*-win-x64.zip
+
   build-windows:
+    if: ${{ !startsWith(github.ref, 'refs/tags/v2.') }}
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -71,7 +103,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         shell: pwsh
         run: |
-          $files = Get-ChildItem -Path "app/release" -Filter "AllegroVoice-*.exe" | Sort-Object Name
+          $files = Get-ChildItem -Path "app/release" -Filter "AllegroVoice-*.exe" | Where-Object Name -NotLike 'AllegroVoice-Studio-*' | Sort-Object Name
           if (-not $files) { throw "No AllegroVoice-*.exe artifacts found in app/release" }
           $lines = foreach ($f in $files) {
             $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLower()
