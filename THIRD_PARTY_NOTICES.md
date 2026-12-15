@@ -14,21 +14,15 @@ The MIT License in [LICENSE](LICENSE) applies **only** to original source code c
 
 ## 2. Open-Source Libraries
 
-- **Electron** — MIT License (OpenJS Foundation / Electron contributors)
 - **Tauri 2** (Windows preview) — Apache-2.0 OR MIT
 - **rfd** (Windows preview) — MIT License
 - **Vue 3** (Studio) — MIT License
 - **lucide-vue-next** (Studio) — ISC License
 - **unity-rs-core** (Studio) — MIT License
-- **React & React DOM** — MIT License (Meta Platforms, Inc.)
 - **PixiJS** — MIT License (PixiJS contributors)
 - **`@sekai-world/pixi-live2d-display-mulmotion`** — MIT License
-- **`lucide-react`** — ISC License
 - **`adm-zip`** — MIT License
-- **`unity-rs`** — MIT License
 - **`cridecoder`** — MIT License (`seiunx-dev/cridecoder`)
-- **`msgpack`** — Apache-2.0 License
-- **`cryptography`** — Apache-2.0 OR BSD-3-Clause
 
 ## 3. External Runtime Tools
 

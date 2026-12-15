@@ -1,4 +1,4 @@
-import type { VoiceEntry, VoiceGroup } from '../src/lib/types'
+import type { VoiceEntry, VoiceGroup } from './lib/types'
 
 // Retain the exact support color on the large controls. Use a higher-contrast
 // variant for small text, especially for yellow and pastel character colors.

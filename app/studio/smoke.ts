@@ -1,5 +1,5 @@
-import type { CatalogData, VoiceGroup } from '../src/lib/types'
-import type { StageVisualState } from '../src/stage/VoiceStageEngine'
+import type { CatalogData, VoiceGroup } from './lib/types'
+import type { StageVisualState } from './stage/VoiceStageEngine'
 import type { usePlayer } from './player'
 import { invoke, render, join, ext, type Info, call } from './native'
 // Store only block averages so the external decoder can compare the first frame

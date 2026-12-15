@@ -1,7 +1,7 @@
 import { ref, shallowRef, computed, onBeforeUnmount } from 'vue'
-import type { PreparedEntry, VoiceEntry } from '../src/lib/types'
-import { VoiceStageEngine } from '../src/stage/VoiceStageEngine'
-import { previewTime } from '../src/lib/timeline'
+import type { PreparedEntry, VoiceEntry } from './lib/types'
+import { VoiceStageEngine } from './stage/VoiceStageEngine'
+import { previewTime } from './lib/timeline'
 import { prepare } from './native'
 
 export function usePlayer(error: (message: unknown) => void) {

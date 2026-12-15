@@ -1,8 +1,8 @@
-import type { AppInfo, AppConfig, CatalogData, PreparedEntry, ExportFormat } from '../src/lib/types'
+import type { AppInfo, AppConfig, CatalogData, PreparedEntry, ExportFormat } from './lib/types'
 import { limitedPass } from './limitedPass'
 import { canvasColor, type VideoColor } from './videoColor'
-import { canvasCodec } from '../src/stage/canvasEncoder'
-import type { VoiceStageEngine, StageVisualState } from '../src/stage/VoiceStageEngine'
+import { canvasCodec } from './stage/canvasEncoder'
+import type { VoiceStageEngine, StageVisualState } from './stage/VoiceStageEngine'
 type Invoke = <T>(name: string, args?: object, options?: { headers: Record<string, string> }) => Promise<T>
 export const invoke: Invoke = (window as unknown as { __TAURI__: { core: { invoke: Invoke } } }).__TAURI__.core
   .invoke

@@ -1,17 +1,9 @@
-import { defineConfig } from 'vite';
-import react from '@vitejs/plugin-react';
-import tailwindcss from '@tailwindcss/vite';
-
+import { defineConfig } from 'vite'
+import vue from '@vitejs/plugin-vue'
 export default defineConfig({
+  root: 'studio',
   base: './',
-  plugins: [react(), tailwindcss()],
-  server: {
-    port: 5178,
-    strictPort: true,
-  },
-  build: {
-    outDir: 'dist',
-    emptyOutDir: true,
-    chunkSizeWarningLimit: 1800,
-  },
-});
+  publicDir: '../public',
+  plugins: [vue()],
+  build: { outDir: '../dist-studio', emptyOutDir: true, chunkSizeWarningLimit: 1600 },
+})

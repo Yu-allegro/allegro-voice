@@ -7,7 +7,7 @@ app/.vite/
 app/tsconfig.tsbuildinfo
 releases/
 
-# Frozen backend & Python caches
+# Local legacy outputs and Python caches
 backend/build/
 backend/dist/
 backend/*.spec
@@ -37,7 +37,7 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Tauri preview
+# Studio
 app/src-tauri/target/
 app/src-tauri/gen/
 app/dist-studio/

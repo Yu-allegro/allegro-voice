@@ -1,4 +1,4 @@
-import { encodeCanvas } from '../src/stage/canvasEncoder'
+import { encodeCanvas } from './stage/canvasEncoder'
 
 // Some WebView2 drivers write full-range samples but omit H.264 VUI. Measure
 // native luma before muxing, since decoderConfig.colorSpace can also be absent.

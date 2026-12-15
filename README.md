@@ -1,67 +1,29 @@
-# Allegro Voice
+# Allegro Voice Studio
 
-A lightweight desktop player and offline recorder for Project SEKAI Live2D voice lines.
+A Windows x64 desktop player and offline recorder for Project SEKAI Live2D voice lines.
 
 `by Y.M.Z` ([Yu-allegro](https://github.com/Yu-allegro)) · `MIT`
 
----
+## Getting started
 
-## Overview
+Download the Studio 2.x ZIP from [Releases](https://github.com/Yu-allegro/allegro-voice/releases), extract it to a writable folder and launch `AllegroVoice.exe`. Studio requires WebView2. For video export, put FFmpeg on PATH or select it in Settings. See the [acceptance checklist](app/src-tauri/验收说明.md) for first launch, cache import and limitations.
 
-Built for previewing and capturing birthday, anniversary, and home-screen Live2D voice performances directly on the desktop.
+## Development
 
-- **Stage Preview**: Recreates archive and home-screen scenes alongside transparent, chroma-key, and custom backgrounds, with free framing, timeline scrubbing, and live dialogue editing.
-- **Offline Export**: Single-pass 60fps capture to MP4, transparent WebM, and transparent MOV in landscape or portrait presets, for a single line or a whole group (with dialogue text sidecars).
-- **Standalone Distribution**: Windows releases bundle a self-contained backend — no local Python setup needed.
-
----
-
-## Getting Started
-
-### Download
-
-Grab the Windows installer or portable build from [Releases](https://github.com/Yu-allegro/allegro-voice/releases).
-
-- Video export requires `ffmpeg` on `PATH` (e.g. `winget install Gyan.FFmpeg`) or configured in Settings.
-- Release binaries are unsigned; on Windows SmartScreen, choose **More info → Run anyway** on first launch.
-
-### Build from Source
-
-Requires `Node.js 22+`, `Python 3.10+`, and `ffmpeg`.
-
-```bash
-npm --prefix app ci
-pip install -r backend/requirements-dev.txt
-
-# Verify & run in dev mode
-npm run verify
-npm run electron:dev
-
-# Build frozen backend & Windows installers
-npm run build:backend
-npm --prefix app run build:win
-```
-
----
-
-## Notes & License
-
-- Made for personal study, preview, and non-commercial creative use. Not affiliated with SEGA, Colorful Palette, Crypton Future Media, or Live2D Inc.
-- Original source code is released under the [MIT License](LICENSE). Third-party SDKs, fonts, and UI assets remain the property of their respective copyright holders — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-## Windows x64 preview · Allegro Voice Studio
-
-Studio 2.0.0-rc.1 uses Tauri 2, Vue 3 and a native Rust backend. This release candidate shares the TypeScript Live2D stage with 1.x. It uses WebView2 and invokes a system FFmpeg for video export. No Python service or Electron runtime is bundled. The 1.x build, profile and updater remain separate. Read the [acceptance checklist](app/src-tauri/验收说明.md) for first launch and limitations.
+Studio is the only maintained version. The Vue 3 frontend, Live2D stage and timeline live in `app/studio`. The Tauri 2 shell and Rust backend live in `app/src-tauri`.
 
 On Windows x64, install the MSVC Rust toolchain, Visual Studio C++ build tools with the Windows SDK, WebView2 and Node.js 22.12+ with npm. From the repository root run
 
 ```powershell
 npm --prefix app ci
-npm run build:preview
-cargo test --locked --release --manifest-path app/src-tauri/Cargo.toml
+npm run verify
+npm run dev
+npm run build:win
 ```
 
-The build compiles the Vue entry before Cargo embeds it and writes `app/release/AllegroVoice-Studio/AllegroVoice.exe` and the versioned Windows ZIP. For UI-only type checks and builds, run `npm --prefix app run build:studio`. The Electron workflow still uses `npm run verify`.
+`npm run verify` runs Vitest, type-checks and builds the frontend, then runs the Rust tests. Use `npm run dev` to rebuild and launch the desktop app. Cargo embeds the files from `app/dist-studio`. The Windows build writes the unpacked application, ZIP and updater EXE to `app/release`.
+
+## Optional checks
 
 For a hidden smoke test, set `ALLEGRO_PREVIEW_SMOKE_DIR` to an absolute disposable directory for that process only. The executable writes `report.json` and test exports there. An empty profile tests startup. A prepared `data-cache` with entry 7441 or 7348 and FFmpeg on PATH exercises playback, seeking, transcript export and all three video formats. Add `ALLEGRO_TEST_IMPORT=1` only to test copying the local 1.x resource cache into a fresh test directory. Set `ALLEGRO_TEST_GROUP=1` with a fully cached test group to verify batch MP4 export at 1080p/30 fps. Never use your working profile as the smoke directory.
 
@@ -71,8 +33,13 @@ For the motion cache regression, point `ALLEGRO_REPAIR_FIXTURE` at a disposable 
 
 ### Studio releases and in-app updates
 
-Keep the Studio version in `app/src-tauri/Cargo.toml` and `Cargo.lock` consistent with the release tag. A `v2.<minor>.<patch>` tag (optionally with a prerelease suffix) runs the Studio job. The ZIP is for initial installs. The updater needs the separate `AllegroVoice-Studio-<version>-win-x64.exe` asset generated by the same build. Keep this exact name and upload it directly to GitHub Releases. The Studio job leaves the 1.x latest-release endpoint alone.
+Keep the Studio version in `app/src-tauri/Cargo.toml` and `Cargo.lock`, both package manifests and the npm lockfile consistent with the release tag. A `v2.<minor>.<patch>` tag (optionally with a prerelease suffix) runs the Studio job. The ZIP is for initial installs. The updater needs the separate `AllegroVoice-Studio-<version>-win-x64.exe` asset generated by the same build. Keep this exact name and upload it directly to GitHub Releases. Manual branch runs build and test without publishing.
 
 Studio checks public GitHub releases on request or at startup if opted in. Only newer 2.x versions qualify. Stable clients exclude prereleases. Installation requires confirmation, a writable program directory, and a matching GitHub asset size and SHA-256 digest. This integrity check relies on the repository and GitHub, with no independent publisher signature. Only the executable is replaced. The previous executable stays in a versioned backup folder next to it. If launching the replacement fails, Studio attempts to restore the original. For a later startup failure, run the backup manually.
 
 Run `npm --prefix app test` for the theme and update UI logic. The Rust tests cover version selection, integrity checks, rollback and replacing a running copy. To exercise just the live metadata check, run `cargo test --locked --release --manifest-path app/src-tauri/Cargo.toml check_public_release_feed -- --ignored`.
+
+## Notes & License
+
+- Made for personal study, preview, and non-commercial creative use. Not affiliated with SEGA, Colorful Palette, Crypton Future Media, or Live2D Inc.
+- Original source code is released under the [MIT License](LICENSE). Third-party SDKs, fonts, and UI assets remain the property of their respective copyright holders — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

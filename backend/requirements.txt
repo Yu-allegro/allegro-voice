@@ -1,4 +1,0 @@
-unity-rs>=0.6.3,<1.0
-cridecoder>=0.3.7,<1.0
-msgpack>=1.1.0,<2.0
-cryptography>=44.0.0,<50.0

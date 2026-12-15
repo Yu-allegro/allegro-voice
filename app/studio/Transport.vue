@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { Play, Pause, SkipBack, SkipForward, Repeat2 } from 'lucide-vue-next'
-import type { LipSyncData } from '../src/lib/types'
+import type { LipSyncData } from './lib/types'
 const props = defineProps<{
   lip?: LipSyncData
   playing: boolean

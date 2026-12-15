@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -27,26 +27,8 @@ jobs:
           cache: 'npm'
           cache-dependency-path: 'app/package-lock.json'
 
-      - name: Setup Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          cache: 'pip'
-          cache-dependency-path: 'backend/requirements.txt'
-
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-
-      - name: Install Python backend dependencies
-        run: pip install -r backend/requirements.txt
-
-      - name: Install app dependencies
-        env:
-          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
-        run: npm --prefix app ci
-
-      - name: Check UI copy, run tests and build web bundle
-        run: npm run verify:fast
+      - run: npm --prefix app ci
+      - run: npm run verify
 
   secret-scan:
     runs-on: ubuntu-latest

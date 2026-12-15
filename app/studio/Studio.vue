@@ -31,7 +31,7 @@ import {
   ChevronRight,
   Heart,
 } from 'lucide-vue-next'
-import type { CatalogData, VoiceEntry, VoiceGroup, BackgroundPreset, ExportFormat } from '../src/lib/types'
+import type { CatalogData, VoiceEntry, VoiceGroup, BackgroundPreset, ExportFormat } from './lib/types'
 import { call, invoke, pick, catalog, prepare, ext, frames, render, join, type Info, type Config } from './native'
 import { usePlayer } from './player'
 import Transport from './Transport.vue'
