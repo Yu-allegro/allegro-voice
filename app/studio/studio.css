@@ -226,15 +226,37 @@ header {
   padding: 0 19px;
   gap: 6px;
 }
-.emblem {
-  display: grid;
-  place-items: center;
-  background: linear-gradient(
-    135deg,
-    var(--character),
-    color-mix(in srgb, var(--character) 80%, var(--button-hover))
-  );
-  color: var(--button-ink);
+
+header {
+  background: linear-gradient(110deg, var(--soft), transparent 32%);
+}
+header .source {
+  border-radius: 20px;
+}
+header .source.active {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--character) 24%, transparent);
+}
+.primary,
+.play {
+  position: relative;
+  isolation: isolate;
+}
+.primary::before,
+.play::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: -1;
+  background: linear-gradient(165deg, #ffffff36, transparent 42%, #00000008);
+  box-shadow: inset 0 1px 1px #ffffff80, inset 0 -1px 2px #07123124;
+}
+.play:not(:disabled):hover {
+  transform: scale(1.07);
+}
+.play:not(:disabled):active {
+  transform: scale(.94);
 }
 .mark {
   width: 39px;
@@ -312,20 +334,44 @@ main {
   padding: 0;
 }
 .switch {
-  background: var(--ground);
-  border-radius: 9px;
+  --columns: 2;
+  display: grid;
+  grid-template-columns: repeat(var(--columns), 1fr);
+  position: relative;
+  background: linear-gradient(120deg, var(--soft), var(--ground));
+  border-radius: 13px;
   padding: 3px;
-  gap: 3px;
+  box-shadow: inset 0 1px 3px #091c3814;
+}
+.controls .switch {
+  --columns: 3;
+}
+.switch::before {
+  content: '';
+  position: absolute;
+  inset: 3px auto 3px 3px;
+  width: calc((100% - 6px) / var(--columns));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--paper) 88%, transparent);
+  box-shadow: inset 0 1px 1px #ffffff63, 0 1px 4px #12284a21;
+  transition: transform .32s cubic-bezier(.2, .84, .28, 1.16);
+}
+.switch:has(:nth-child(2)[aria-pressed=true])::before {
+  transform: translateX(100%);
+}
+.switch:has(:nth-child(3)[aria-pressed=true])::before {
+  transform: translateX(200%);
 }
 .switch button {
-  flex: 1;
+  position: relative;
   padding: 6px;
   font-size: 12px;
 }
-.switch button.active {
-  background: var(--paper);
-  color: var(--ink);
-  box-shadow: 0 1px 4px #12284a13;
+.switch button:not(:disabled):hover {
+  background: transparent;
+}
+.switch button[aria-pressed=true] {
+  color: var(--a);
   font-weight: 600;
 }
 .library .switch {
@@ -479,15 +525,53 @@ main {
   justify-content: center;
   gap: 13px;
   text-align: center;
-  background: radial-gradient(ellipse at 50% 55%, var(--ground) 10%, transparent 68%);
+  background:
+    radial-gradient(ellipse at 50% 65%, var(--ground) 6%, transparent 58%),
+    radial-gradient(ellipse at 28% 20%, var(--soft), transparent 64%),
+    radial-gradient(ellipse at 86% 78%, #9985ff24, transparent 57%);
+}
+.signal {
+  display: flex;
+  align-items: center;
+  gap: 26px;
+  height: clamp(72px, 23cqh, 112px);
+}
+.bars {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 100%;
+  mask-image: linear-gradient(90deg, transparent, black 85%);
+  opacity: .55;
+}
+.bars i {
+  width: 4px;
+  background: var(--character);
+  border-radius: 4px;
+}
+.bars:nth-child(2) {
+  order: 1;
+  transform: scaleX(-1);
 }
 .emblem {
-  width: 65px;
-  height: 65px;
-  border-radius: 21px;
-  box-shadow: 0 12px 34px color-mix(in srgb, var(--character) 20%, transparent);
+  display: grid;
+  place-items: center;
+  width: 72px;
+  height: 72px;
+  color: var(--button-ink);
+  border-radius: 22px;
+  background:
+    linear-gradient(150deg, #fff7, transparent 46%, #fff2),
+    var(--character);
+  box-shadow:
+    inset 1px 2px 2px #ffffffaa,
+    inset -1px -2px 4px #0c254426,
+    0 12px 28px color-mix(in srgb, var(--character) 32%, transparent);
   transform: rotate(-7deg);
-  margin-bottom: 6px;
+}
+.welcome .border {
+  background: color-mix(in srgb, var(--paper) 68%, transparent);
+  padding-block: 9px;
 }
 .emblem svg {
   width: 43px;
@@ -506,7 +590,7 @@ main {
   flex: none;
   padding: 0 18px;
   gap: 5px;
-  background: var(--paper);
+  background: linear-gradient(110deg, var(--soft), var(--paper) 48%);
   border-block: 1px solid var(--line);
 }
 .round {
@@ -521,13 +605,14 @@ main {
   width: 16px;
 }
 .wave {
+  min-width: 0;
   height: 36px;
   flex: 1;
   margin: 0 6px;
   position: relative;
   display: flex;
   align-items: center;
-  gap: 1px;
+  gap: min(1px, .07vw);
 }
 .wave i {
   flex: 1;
@@ -863,5 +948,25 @@ time {
   }
   .release-notes {
     max-height: 68px;
+  }
+}
+
+.transport time:first-of-type {
+  color: var(--a);
+  font-weight: 600;
+}
+.wave:has(input:enabled):is(:hover, :focus-within)::after {
+  width: 6px;
+  transform: translateX(-50%);
+  box-shadow: inset 0 0 0 1px #fff7, 0 1px 5px #07172842;
+}
+@media (prefers-reduced-motion: reduce) {
+  button,
+  .switch::before {
+    transition: none;
+  }
+  button:not(:disabled):active,
+  .play:not(:disabled):is(:hover, :active) {
+    transform: none;
   }
 }

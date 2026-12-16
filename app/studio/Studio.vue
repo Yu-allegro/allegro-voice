@@ -531,9 +531,9 @@ onBeforeUnmount(() => {
             <X /></button
         ></label>
         <div class="switch">
-          <button :class="{ active: tab === 'birthdayGroups' }" @click="changeTab('birthdayGroups')">
+          <button :aria-pressed="tab === 'birthdayGroups'" @click="changeTab('birthdayGroups')">
             生日 / 纪念</button
-          ><button :class="{ active: tab === 'otherGroups' }" @click="changeTab('otherGroups')">
+          ><button :aria-pressed="tab === 'otherGroups'" @click="changeTab('otherGroups')">
             日常 / 季节
           </button>
         </div>
@@ -607,7 +607,13 @@ onBeforeUnmount(() => {
             @dblclick="!lock && reset()"
           />
           <div v-if="!item && !busy" class="welcome">
-            <div class="emblem"><AudioLines /></div>
+            <div class="signal" aria-hidden="true">
+              <div v-for="side in 2" :key="side" class="bars">
+                <i v-for="(h, i) in [8,14,6,12,22,38,20,10,18,30,54,76,40,24,12,26,48,32,16]"
+                   :key="i" :style="{ height: h + '%' }" />
+              </div>
+              <div class="emblem"><AudioLines /></div>
+            </div>
             <h1>
               {{
                 loading
@@ -630,12 +636,10 @@ onBeforeUnmount(() => {
                     : '在左侧选择分组，点击台词即可试听。'
               }}
             </p>
-            <button v-if="!lock && !loading && !data?.status.ready" class="primary" @click="refresh('public')">
-              <CloudDownload />同步语音库
-            </button>
-            <button v-if="!lock && !loading && !data?.status.ready" class="border" @click="refresh('import')">
-              <FolderOpen />导入 1.x 资源缓存
-            </button>
+            <div v-if="!lock && !loading && !data?.status.ready" class="line">
+              <button class="primary" @click="refresh('public')"><CloudDownload />同步语音库</button>
+              <button class="border" @click="refresh('import')"><FolderOpen />导入 1.x 资源缓存</button>
+            </div>
             <button v-else-if="!lock && !loading && entry" class="border" @click="select(entry)">
               <RefreshCw />重试
             </button>
@@ -758,7 +762,7 @@ onBeforeUnmount(() => {
               <button
                 v-for="f in ['mp4', 'webm_alpha', 'mov_alpha'] as const"
                 :key="f"
-                :class="{ active: options.format === f }"
+                :aria-pressed="options.format === f"
                 @click="options.format = f"
               >
                 {{ ext(f).toUpperCase() }}
