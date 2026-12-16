@@ -66,7 +66,13 @@ impl VideoColor {
 
 // WebGL readback is full-range RGBA. Explicitly convert as well as tag it.
 fn raw_filter(pixel_format: &str) -> String {
-    format!("vflip,scale=in_range=pc:out_range=tv:out_color_matrix=bt709,format={pixel_format},setparams=range=limited:colorspace=bt709:color_primaries=bt709:color_trc=bt709")
+    // Alpha readback is already top-down on both GPU and CPU.
+    let flip = if pixel_format == "yuv420p" {
+        "vflip,"
+    } else {
+        ""
+    };
+    format!("{flip}scale=in_range=pc:out_range=tv:out_color_matrix=bt709,format={pixel_format},setparams=range=limited:colorspace=bt709:color_primaries=bt709:color_trc=bt709")
 }
 struct Job {
     child: Child,
@@ -170,6 +176,24 @@ fn encoder(exe: &Path, size: &str, fps: &str, hardware: bool) -> Encoder {
     )
 }
 impl Exports {
+    pub fn temporary(&self, out: &Path, clean: bool) -> Result<usize> {
+        let pattern = regex::Regex::new(r"^\.voice-[a-f0-9]{16}\.tmp\.(mp4|webm|mov)$")?;
+        let slot = self.active_job.acquire();
+        ensure!(!clean || slot.is_none(), "导出期间无法清理临时文件");
+        let mut removed = 0;
+        for entry in fs::read_dir(out)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file()
+                && pattern.is_match(&entry.file_name().to_string_lossy())
+            {
+                if clean {
+                    fs::remove_file(entry.path())?;
+                }
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
     pub fn active(&self) -> bool {
         self.active_job.acquire().is_some()
     }
@@ -553,6 +577,31 @@ mod tests {
     }
 
     #[test]
+    fn temporary_cleanup_only_removes_exact_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let exports = Exports::default();
+        for name in [
+            ".voice-0123456789abcdef.tmp.mov",
+            ".voice-0123456789abcdef.tmp.mp4.bak",
+            ".voice-xyz.tmp.webm",
+            "project.mov",
+        ] {
+            fs::write(dir.join(name), b"test")?;
+        }
+        fs::create_dir(dir.join(".voice-0123456789abcdef.tmp.webm"))?;
+        assert_eq!(exports.temporary(dir, false)?, 1);
+        assert_eq!(exports.temporary(dir, true)?, 1);
+        assert_eq!(fs::read_dir(dir)?.count(), 4);
+        assert_eq!(exports.temporary(dir, false)?, 0);
+        assert!(raw_filter("yuv420p").starts_with("vflip,"));
+        for fmt in ["yuva420p", "yuva444p10le"] {
+            assert!(!raw_filter(fmt).contains("vflip"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn canceled_job_keeps_previous_output() -> Result<()> {
         if ffmpeg("").is_none() {
             return Ok(());
@@ -593,6 +642,7 @@ mod tests {
         };
         let info = exports.start(&paths, opts())?;
         let job = crate::text(&info, "jobId");
+        assert!(exports.temporary(&paths.output, true).is_err());
         assert!(exports.start(&paths, opts()).is_err());
         exports.cancel(Some("stale"));
         assert!(exports.active());

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
-import { themeFor } from './theme'
+import { characterAvatarUrl, themeFor } from './theme'
 import { useUpdates } from './updates'
 import {
   ONBOARDING_STEP_COUNT,
@@ -31,6 +31,17 @@ describe('Studio character colors', () => {
     expect(light['--character']).toBe(entry.accentColor)
     expect(light['--a']).not.toBe(dark['--a'])
     expect(dark['--button-ink']).toBe('#070b14')
+  })
+
+  it('resolves chibi avatar URLs only for valid character IDs 1..26', () => {
+    expect(characterAvatarUrl(1)).toBe('./game-ui/chibi/chr_1.png')
+    expect(characterAvatarUrl(8)).toBe('./game-ui/chibi/chr_8.png')
+    expect(characterAvatarUrl(26)).toBe('./game-ui/chibi/chr_26.png')
+    expect(characterAvatarUrl(0)).toBeNull()
+    expect(characterAvatarUrl(27)).toBeNull()
+    expect(characterAvatarUrl(-1)).toBeNull()
+    expect(characterAvatarUrl(1.5)).toBeNull()
+    expect(characterAvatarUrl(Number.NaN)).toBeNull()
   })
 })
 

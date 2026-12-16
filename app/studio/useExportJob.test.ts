@@ -20,7 +20,7 @@ function fixture() {
     info: { checkpoint: null } as Info, player, customHash, busy: ref(''), right: ref(false), lock: ref(false),
     group: shallowRef({ key: 'group', entries } as VoiceGroup),
     data: shallowRef({ status: { dataVersion: '2' } } as CatalogData),
-    cfg: ref({ masterSource: 'moesekai' as const, assetSource: 'auto' as const, outputDir: 'out', ffmpegPath: '', localServerDir: '' }), cached: ref(new Set<number>()),
+    cfg: ref({ manualMaster: false, masterSource: 'moesekai' as const, assetSource: 'auto' as const, outputDir: 'out', ffmpegPath: '', localServerDir: '' }), cached: ref(new Set<number>()),
     visual: ref({ viewport: { width: 1920, height: 1080 }, bgPreset: 'archive' as const,
       zoom: 1, offsetX: 0, offsetY: 0, bubbleText: '', showBubble: true, customBgDataUrl: null }),
     options: { format: 'mp4' as const, fps: 60, hardware: false }, tell: vi.fn(),
@@ -69,4 +69,27 @@ it('keeps a failed final rename pending across cancellation', async () => {
   expect(resumeLabel.value).toContain('重试 1 条')
   expect(await job('all', 1)).toBe(3)
   expect(render.mock.calls.map(c => c[1].entry.id)).toEqual([1, 2, 1, 2, 3])
+})
+
+it('caches three at a time and counts failures', async () => {
+  const { job, ctx, progress, failures } = fixture()
+  prepare.mockResolvedValueOnce(prepared(1)).mockRejectedValueOnce(Error('offline'))
+  const result = job('cache')
+  expect(prepare).toHaveBeenCalledTimes(3)
+  expect(await result).toBe(2)
+  expect(progress.value).toBe(1)
+  expect(failures.value).toEqual(['2 · Test · Error: offline'])
+  expect([...ctx.cached.value]).toEqual([1, 3])
+})
+
+it('drains in-flight cache requests without scheduling more after cancellation', async () => {
+  const { job, ctx, cancelJob, progress } = fixture()
+  const g = ctx.group.value
+  ctx.group.value = { ...g, entries: [...g.entries, { ...g.entries[0], id: 4 }] }
+  const result = job('cache')
+  expect(prepare).toHaveBeenCalledTimes(3)
+  cancelJob()
+  expect(await result).toBe(3)
+  expect(progress.value).toBe(0.75)
+  expect(prepare).toHaveBeenCalledTimes(3)
 })

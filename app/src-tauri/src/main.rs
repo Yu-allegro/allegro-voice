@@ -55,6 +55,9 @@ struct Config {
     output_dir: String,
 }
 
+// Keep bundle parsing and the Unity HTTP client on the same game engine version.
+const UNITY_VERSION: &str = "2022.3.62f2";
+
 struct Paths {
     data: PathBuf,
     output: PathBuf,
@@ -65,7 +68,7 @@ impl Paths {
     fn load(&self) -> Result<Config, String> {
         match fs::read(self.data.join("settings.json")) {
             Ok(bytes) => {
-                serde_json::from_slice(&bytes).map_err(|e| format!("无法解析预览版设置：{e}"))
+                serde_json::from_slice(&bytes).map_err(|e| format!("无法解析应用设置：{e}"))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
             Err(e) => Err(e.to_string()),
@@ -197,12 +200,45 @@ fn open_project(url: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-fn open_dir(path: PathBuf) -> Result<(), String> {
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum OpenDirTarget {
+    Cache,
+    Output,
+}
+
+fn resolve_open_dir_target(paths: &Paths, target: OpenDirTarget) -> Result<PathBuf, String> {
+    let path = match target {
+        OpenDirTarget::Cache => paths.data.join("data-cache"),
+        OpenDirTarget::Output => {
+            let configured = paths.load()?.output_dir;
+            let dir = if configured.is_empty() {
+                paths.output.clone()
+            } else {
+                configured.into()
+            };
+            paths.check_output(&dir).map_err(|e| e.to_string())?;
+            dir
+        }
+    };
     if !path.is_absolute() {
         return Err("请使用完整目录路径".into());
     }
     fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    if matches!(target, OpenDirTarget::Cache)
+        && !path
+            .canonicalize()
+            .map_err(|e| e.to_string())?
+            .starts_with(paths.data.canonicalize().map_err(|e| e.to_string())?)
+    {
+        return Err("缓存目录无效".into());
+    }
+    Ok(path)
+}
+
+#[tauri::command]
+fn open_dir(paths: State<Paths>, target: OpenDirTarget) -> Result<(), String> {
+    let path = resolve_open_dir_target(&paths, target)?;
     let win = env::var_os("SystemRoot").ok_or("找不到系统目录")?;
     Command::new(PathBuf::from(win).join("explorer.exe"))
         .arg(path)
@@ -317,6 +353,45 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn config_and_directory_targets() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let paths = Paths {
+            data: root.path().into(),
+            output: root.path().join("default"),
+            smoke: false,
+            smoke_group: false,
+        };
+        let resolve = |target| resolve_open_dir_target(&paths, target).map_err(anyhow::Error::msg);
+        assert_eq!(resolve(OpenDirTarget::Output)?, paths.output);
+        assert_eq!(
+            resolve(OpenDirTarget::Cache)?,
+            paths.data.join("data-cache")
+        );
+        assert!(serde_json::from_value::<OpenDirTarget>(json!("other")).is_err());
+        for flag in [false, true] {
+            let dir = root.path().join("custom");
+            let cfg = Config {
+                manual_master: flag,
+                output_dir: dir.display().to_string(),
+                ..Default::default()
+            };
+            let value = serde_json::to_value(cfg)?;
+            assert_eq!(value["manualMaster"], flag);
+            fs::write(
+                paths.data.join("settings.json"),
+                serde_json::to_vec(&value)?,
+            )?;
+            assert_eq!(paths.load().unwrap().manual_master, flag);
+            assert_eq!(resolve(OpenDirTarget::Output)?, dir);
+        }
+        fs::write(
+            paths.data.join("settings.json"),
+            r#"{"outputDir":"relative"}"#,
+        )?;
+        assert!(resolve(OpenDirTarget::Output).is_err());
+        Ok(())
+    }
     #[test]
     fn invalid_settings_do_not_replace_previous_config() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;

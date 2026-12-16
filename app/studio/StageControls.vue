@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { ImagePlus, RotateCcw, SlidersHorizontal } from 'lucide-vue-next'
-import { frames } from './native'
+import { frames, type FrameId } from './lib/frames'
 import type { BackgroundPreset, CostumeItem, PreparedEntry, VoiceEntry } from './lib/types'
 defineProps<{ lock: boolean; entry?: VoiceEntry; item?: PreparedEntry; loading: boolean; costumes: CostumeItem[]; bg: BackgroundPreset }>()
 const emit = defineEmits<{ reset: []; background: [preset: BackgroundPreset]; costume: [bundle: string] }>()
-const preset = defineModel<number>('preset', { required: true })
+const preset = defineModel<FrameId>('preset', { required: true })
 const showBubble = defineModel<boolean>('showBubble', { required: true })
 const bubble = defineModel<string>('bubble', { required: true })
 const backgrounds = [
@@ -25,7 +25,7 @@ const backgrounds = [
     </div>
     <label
       >画幅<select v-model="preset">
-        <option v-for="(f, i) in frames" :key="i" :value="i">{{ f.name }}</option>
+        <option v-for="f in frames" :key="f.id" :value="f.id">{{ f.name }}</option>
       </select></label
     >
     <label

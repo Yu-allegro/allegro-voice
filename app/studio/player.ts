@@ -38,6 +38,8 @@ export function usePlayer(error: (message: unknown) => void) {
     item.value = undefined
     loading.value = false
     URL.revokeObjectURL(url)
+    audio.removeAttribute('src')
+    audio.load()
     url = ''
   }
   function tick(now: number) {

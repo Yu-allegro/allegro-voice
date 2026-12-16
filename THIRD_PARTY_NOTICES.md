@@ -8,7 +8,7 @@ The MIT License in [LICENSE](LICENSE) applies **only** to original source code c
   - Copyright © Live2D Inc. All rights reserved.
   - Distributed under the [Live2D Proprietary Software License](https://www.live2d.com/eula/live2d-proprietary-software-license-agreement_en.html). Not open-source; may only be redistributed as part of an application in compliance with Live2D Inc.'s terms.
 - **Project SEKAI UI Sprites & Typeface (`app/public/game-ui/*`)**
-  - UI sprites (`bg_base_r30_wh.png`, `balloon_talk_direction_wh.png`, `bg_common_ptn_dot_s.png`, `bg_sekai.png`): Copyright © SEGA / Colorful Palette Inc. / Crypton Future Media, INC.
+  - UI sprites (`bg_base_r30_wh.png`, `balloon_talk_direction_wh.png`, `bg_common_ptn_dot_s.png`, `bg_sekai.png`) and chibi character icons (`chibi/chr_1.png`–`chibi/chr_26.png`): Copyright © SEGA / Colorful Palette Inc. / Crypton Future Media, INC.
   - Typeface (`fot-rodinntlgpro-db.otf`): Fontworks Inc. (FOT-RodinNTLGPro-DB).
   - Included solely for personal, non-commercial visual fidelity and educational reference. Commercial redistribution or standalone asset extraction/redistribution is prohibited.
 

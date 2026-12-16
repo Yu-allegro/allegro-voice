@@ -15,6 +15,7 @@ export interface AppInfo {
 }
 
 export interface AppConfig {
+  manualMaster: boolean;
   masterSource: MasterSource;
   assetSource: AssetSource;
   localServerDir: string;

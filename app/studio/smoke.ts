@@ -35,15 +35,25 @@ async function checkControls(id: number) {
   const search = document.querySelector<HTMLInputElement>('.library .search input')!
   search.value = String(id)
   search.dispatchEvent(new Event('input'))
-  await nextTick()
+  const deadline = performance.now() + 2000
+  while (!document.querySelector('.take.selected.match') && performance.now() < deadline)
+    await new Promise(resolve => setTimeout(resolve, 20))
   if (!document.querySelector('.take.selected.match')) throw Error('Search match not highlighted')
   search.value = ''
   search.dispatchEvent(new Event('input'))
 }
 
 async function checkSettings() {
-  const button = (selector: string) => document.querySelector<HTMLButtonElement>(selector)!
-  button('button[title="数据来源"]').click()
+  const button = (selector: string) => {
+    const found = document.querySelector<HTMLButtonElement>(selector)
+    if (!found) throw Error('Missing button ' + selector)
+    return found
+  }
+  button('button[aria-label="数据来源"]').click()
+  await nextTick()
+  const modes = document.querySelectorAll<HTMLInputElement>('input[name="masterMode"]')
+  if (modes.length !== 2 || !modes[0].checked) throw Error('Automatic source mode missing')
+  modes[1].click()
   await nextTick()
   const sources = document.querySelectorAll<HTMLInputElement>('.source-option input')
   if (sources.length !== 4 || !document.querySelector('.source-option input:checked'))
@@ -246,6 +256,15 @@ export async function test(
     const viewport = mp4 ? { width: 1024, height: 1600 } : { width: 640, height: 360 }
     const start = performance.now()
     const out = join(info.defaultOutputDir, 'sample.' + ext(format))
+    let png = ''
+    if (format === 'webm_alpha') {
+      const step = engine.stepAt
+      engine.stepAt = (...args) => {
+        engine.stepAt = step
+        step.apply(engine, args)
+        png = player.host.value!.querySelector('canvas')!.toDataURL('image/png').split(',')[1]
+      }
+    }
     const result = await render(
       engine,
       p,
@@ -256,6 +275,11 @@ export async function test(
       () => {},
     )
     results.push({ ...result, ms: Math.round(performance.now() - start) })
+    if (format === 'webm_alpha') {
+      if (!png) throw Error('Missing transparent reference')
+      await call('save_png', { entryId: id, outputDir: info.defaultOutputDir, png })
+      await call('save_wav', { entryId: id, outputDir: info.defaultOutputDir })
+    }
   }
   if (info.smokeGroup) {
     const ids = await call<number[]>('cache', { groupKey: group.key })

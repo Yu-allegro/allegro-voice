@@ -35,13 +35,7 @@ export const pick = (kind: string, title: string) =>
   invoke<{ path?: string; dataUrl?: string; hash?: string }>('pick', { kind, title })
 export const ext = (format: ExportFormat) => format.split('_')[0]
 export const join = (a: string, b: string) => a.replace(/[\\/]+$/, '') + '\\' + b
-export const frames = [
-  { name: '横屏 · 1080p', width: 1920, height: 1080 },
-  { name: '横屏 · 2K', width: 2560, height: 1440 },
-  { name: '横屏 · 4K', width: 3840, height: 2160 },
-  { name: '竖屏 · 970 × 1920', width: 970, height: 1920 },
-  { name: '生日 · 16:25', width: 1024, height: 1600 },
-]
+export { frames } from './lib/frames'
 export type Output = { format: ExportFormat; fps: number; hardware: boolean; tail: number; fast?: boolean; binaryOnly?: boolean }
 export async function render(
   engine: VoiceStageEngine,

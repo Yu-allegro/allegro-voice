@@ -10,6 +10,8 @@ const play = vi.fn()
 beforeEach(() => {
   vi.stubGlobal('Audio', class {
     play = play
+    load = vi.fn()
+    removeAttribute = vi.fn()
     pause = vi.fn()
     currentTime = 0
   })

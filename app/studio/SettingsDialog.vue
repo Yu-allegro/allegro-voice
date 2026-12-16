@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, onMounted } from 'vue'
+import { computed, ref, onMounted, watch } from 'vue'
 import { Settings2, X, FolderOpen, RefreshCw, Download, Check } from 'lucide-vue-next'
 import { call, invoke, pick, type Info, type Config } from './native'
 import type { useUpdates } from './updates'
@@ -13,6 +13,27 @@ const tab = ref<keyof typeof tabs>(props.sourcesFirst ? 'sources' : 'general')
 const names: Record<MasterSource, string> = {
   moesekai: 'MoeSekai', github: 'MoeSekai · GitHub', haruki: 'Team Haruki', kotori: 'Kotori 8823',
 }
+type Measurement = { source: string; ms: number | null; error: string | null }
+type Diagnostics = {
+  measurements: { masters: Measurement[]; assets: Measurement[] }
+  actual: { tables: string[]; index: string | null; lastDownload: string | null }
+}
+const report = ref<Diagnostics>()
+const testing = ref(false)
+const origins: Record<string, string> = { ...names, official: '日服官方', cache: '本地缓存', local: '本地快照' }
+const origin = (id: string | null) => id && origins[id] || '暂无记录'
+function latency(rows: Measurement[] | undefined, id: string) {
+  const row = rows?.find(r => r.source === id)
+  return row ? [row.ms == null ? '' : row.ms + ' ms', row.error].filter(Boolean).join(' · ') : '未测速'
+}
+async function diagnose(test = false) {
+  if (testing.value) return
+  testing.value = true
+  try { report.value = await call<Diagnostics>(test ? 'test_sources' : 'source_info') }
+  catch (e) { emit('fail', e) }
+  finally { testing.value = false }
+}
+watch(tab, value => { if (value === 'sources') void diagnose() }, { immediate: true })
 const draft = ref({ ...props.cfg })
 const settingsChanged = computed(() =>
   (Object.keys(draft.value) as (keyof Config)[]).some(key => draft.value[key] !== props.cfg[key]))
@@ -170,25 +191,33 @@ async function clean() {
             <small v-if="status?.ready">主数据 {{ status.dataVersion || '未知' }}　·　游戏资源 {{ status.assetVersion || '未知' }}</small>
           </section>
           <section class="source-list">
-            <h3>日服主数据</h3>
-            <p>提供版本信息、台词、角色与服装列表。选择首选来源，保存后在下次同步时生效。获取失败时自动尝试其他来源，备用表须与当前版本匹配。</p>
+            <div class="line"><h3>日服主数据</h3>
+              <button :disabled="lock || testing" @click="diagnose(true)">{{ testing ? '检测中…' : '立即测速' }}</button>
+            </div>
+            <small v-if="report">最近同步 · 数据表 {{ report.actual.tables.map(origin).join('、') || '暂无记录' }} · 资源索引 {{ origin(report.actual.index) }} · 最近下载 {{ origin(report.actual.lastDownload) }}</small>
+            <div class="asset-options">
+              <label><input v-model="draft.manualMaster" name="masterMode" type="radio" :value="false" :disabled="lock" />自动测速择优（推荐）</label>
+              <label><input v-model="draft.manualMaster" name="masterMode" type="radio" :value="true" :disabled="lock" />手动指定首选来源</label>
+            </div>
+            <p>提供版本信息、台词、角色与服装列表。保存后在下次同步时生效。获取失败时自动尝试其他来源，备用表须与当前版本匹配。</p>
             <label v-for="source in info.masterSources" :key="source.id" class="source-option">
-              <input v-model="draft.masterSource" type="radio" name="masterSource" :value="source.id" :disabled="lock" />
+              <input v-if="draft.manualMaster" v-model="draft.masterSource" type="radio" name="masterSource" :value="source.id" :disabled="lock" />
+              <span v-else aria-hidden="true" />
               <span><strong>{{ names[source.id] }}</strong><code>{{ source.url }}</code></span>
-              <small v-if="draft.masterSource === source.id">首选</small>
+              <small>{{ draft.manualMaster && draft.masterSource === source.id ? '首选 · ' : '' }}{{ latency(report?.measurements.masters, source.id) }}</small>
             </label>
           </section>
           <section class="source-list">
             <h3>游戏资源</h3>
-            <p>提供语音、模型、动作和背景。优先使用已有缓存。自动模式下，一个服务不可用时会尝试另一个。保存后在下次同步或重启时生效。</p>
+            <p>提供语音、模型、动作和背景。优先使用已有缓存。自动模式下，一个服务不可用时会尝试另一个。保存后在下次获取资源时生效。</p>
             <div class="asset-options">
               <label v-for="(name, value) in { auto: '自动', official: '仅日服官方', moesekai: '仅 MoeSekai 镜像' }" :key="value">
                 <input type="radio" name="assetSource" :value="value" v-model="draft.assetSource" :disabled="lock" />
                 {{ name }}
               </label>
             </div>
-            <div class="asset-host"><span>日服官方</span><code>*.sekai.colorfulpalette.org</code></div>
-            <div class="asset-host"><span>MoeSekai</span><code>{{ info.mirrorUrl }}</code></div>
+            <div class="asset-host"><span>日服官方</span><small>{{ latency(report?.measurements.assets, 'official') }}</small></div>
+            <div class="asset-host"><span>MoeSekai</span><small>{{ latency(report?.measurements.assets, 'moesekai') }}</small></div>
           </section>
           <section class="source-list">
             <h3>本地快照</h3>
@@ -204,7 +233,7 @@ async function clean() {
         <AboutStudio v-else :version="info.shellVersion" @fail="emit('fail', $event)" />
       </div>
       <div v-if="tab !== 'about' || settingsChanged" class="line">
-        <button @click="invoke('open_dir', { path: info.cacheDir }).catch(e => emit('fail', e))">
+        <button @click="invoke('open_dir', { target: 'cache' }).catch(e => emit('fail', e))">
           <FolderOpen />打开缓存目录</button
         ><span class="spacer" /><button class="primary" :disabled="lock" @click="save()">
           <Check />保存设置

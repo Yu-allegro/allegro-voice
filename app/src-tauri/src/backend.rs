@@ -105,15 +105,10 @@ fn dispatch(app: &tauri::AppHandle, op: &str, args: Value) -> Result<Value> {
             )?;
             return Ok(Value::Null);
         }
-        "temporary" => {
+        "temporary" | "clean_temporary" => {
             let out = Path::new(text(&args, "outputDir"));
             paths.check_output(out)?;
-            let pattern = regex::Regex::new(r"^\.voice-[a-f0-9]{16}\.tmp\.(mp4|webm|mov)$")?;
-            let count = std::fs::read_dir(out)?
-                .flatten()
-                .filter(|e| pattern.is_match(&e.file_name().to_string_lossy()))
-                .count();
-            return Ok(json!(count));
+            return Ok(json!(exports.temporary(out, op == "clean_temporary")?));
         }
         "checkpoint" => {
             crate::atomic(
@@ -201,6 +196,14 @@ fn dispatch(app: &tauri::AppHandle, op: &str, args: Value) -> Result<Value> {
                 )
             };
             assets::prepare(&lib, e, costume)
+        }
+        "save_wav" | "save_png" => {
+            let out = Path::new(text(&args, "outputDir"));
+            paths.check_output(out)?;
+            let e = lib.entry(num(&args, "entryId"))?;
+            let png = (op == "save_png").then(|| text(&args, "png"));
+            assets::save_entry(&lib, e, out, png)?;
+            Ok(Value::Null)
         }
         "text" | "cache" => {
             let g = lib

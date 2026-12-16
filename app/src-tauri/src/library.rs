@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 mod mirror;
@@ -210,7 +210,10 @@ fn http_with_timeout(timeout: Duration) -> Result<Client> {
     Ok(Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .https_only(true)
-        .user_agent("UnityPlayer/2022.3.62f2 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)")
+        .user_agent(format!(
+            "UnityPlayer/{} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
+            crate::UNITY_VERSION
+        ))
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(8).min(timeout))
         .build()?)
@@ -351,6 +354,45 @@ impl Remote {
     }
 }
 
+#[derive(Default)]
+struct ResourceLocks(Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>);
+
+impl ResourceLocks {
+    fn get(&self, key: &Path) -> Arc<Mutex<()>> {
+        let mut locks = self.0.acquire();
+        if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        if locks.len() >= 128 {
+            locks.retain(|_, lock| lock.strong_count() != 0);
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(key.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+}
+
+#[derive(Default)]
+pub struct Origins(Mutex<Vec<&'static str>>);
+impl Origins {
+    fn record(&self, origin: &'static str) {
+        let mut current = self.0.acquire();
+        if !current.contains(&origin) {
+            current.push(origin);
+        }
+    }
+    pub fn list(&self) -> V {
+        let current = self.0.acquire();
+        if current.is_empty() {
+            json!(["cache"])
+        } else {
+            json!(*current)
+        }
+    }
+}
+
+type AudioTracks = Arc<Vec<cridecoder::acb::DecodedAcbTrack>>;
+
 pub struct Library {
     pub dir: PathBuf,
     pub catalog: V,
@@ -362,10 +404,10 @@ pub struct Library {
     pub asset_source: Mutex<AssetSource>,
     measurements: Mutex<probe::Report>,
     activity: probe::Activity,
-    mirror: Mutex<Option<mirror::Mirror>>,
-    remote: Mutex<Option<Remote>>,
-    pub work: Mutex<()>,
-    pub audio: Mutex<Option<(String, Vec<cridecoder::acb::DecodedAcbTrack>)>>,
+    mirror: Mutex<Option<Arc<mirror::Mirror>>>,
+    remote: Mutex<Option<Arc<Remote>>>,
+    locks: ResourceLocks,
+    pub audio: Mutex<Option<(String, AudioTracks)>>,
 }
 impl Library {
     pub fn load(dir: &Path, local: &str, mode: &str) -> Result<Self> {
@@ -572,9 +614,9 @@ impl Library {
             asset_source: Mutex::new(asset_source),
             measurements: Mutex::new(measurements),
             activity,
-            mirror: Mutex::new(mirror),
-            remote: Mutex::new(remote),
-            work: Mutex::new(()),
+            mirror: Mutex::new(mirror.map(Arc::new)),
+            remote: Mutex::new(remote.map(Arc::new)),
+            locks: ResourceLocks::default(),
             audio: Mutex::new(None),
         })
     }
@@ -592,16 +634,8 @@ impl Library {
         }
         Ok(json!({"measurements":*report,"actual":self.activity.info()}))
     }
-    pub fn begin_entry(&self) {
-        self.activity.assets.acquire().clear();
-    }
-    pub fn entry_sources(&self) -> V {
-        let current = self.activity.assets.acquire();
-        if current.is_empty() {
-            json!(["cache"])
-        } else {
-            json!(*current)
-        }
+    pub fn resource_lock(&self, key: &Path) -> Arc<Mutex<()>> {
+        self.locks.get(key)
     }
     pub fn groups(&self) -> impl Iterator<Item = &V> {
         ["birthdayGroups", "otherGroups"]
@@ -617,7 +651,7 @@ impl Library {
     pub fn status(&self, local: &str, ffmpeg: Option<PathBuf>) -> V {
         json!({"versionSource":self.version_source.filter(|_|self.snapshot.is_none()),"ready":self.groups().next().is_some(),"mode":if self.snapshot.is_some(){"local"}else{"public"},"dataVersion":text(&self.version,"dataVersion"),"assetVersion":text(&self.version,"assetVersion"),"appVersion":text(&self.version,"appVersion"),"localServerDir":local,"hasLocalServer":!local.is_empty()&&Path::new(local).join("active-snapshot.json").is_file(),"bundleCount":self.hashes.len(),"ffmpegAvailable":ffmpeg.is_some(),"ffmpegPath":ffmpeg})
     }
-    pub fn bundle(&self, name: &str) -> Result<Vec<u8>> {
+    pub fn bundle(&self, name: &str, origins: &Origins) -> Result<Vec<u8>> {
         ensure!(
             name.split('/').all(|s| !s.is_empty()
                 && s != "."
@@ -629,7 +663,7 @@ impl Library {
             let p = s.join("assets").join(format!("{:x}", Sha256::digest(name)));
             if p.is_file() {
                 let bytes = fs::read(p)?;
-                self.activity.record("local");
+                origins.record("local");
                 return Ok(bytes);
             }
         }
@@ -642,11 +676,28 @@ impl Library {
             .dir
             .join("bundles")
             .join(format!("{:x}", Sha256::digest(format!("{name}|{hash}"))));
+        self.cached_bundle(&path, origins, || self.download_bundle(name, hash))
+    }
+    fn cached_bundle(
+        &self,
+        path: &Path,
+        origins: &Origins,
+        download: impl FnOnce() -> Result<(Vec<u8>, AssetSource)>,
+    ) -> Result<Vec<u8>> {
+        let lock = self.resource_lock(path);
+        let _guard = lock.acquire();
         if path.is_file() {
             let bytes = fs::read(path)?;
-            self.activity.record("cache");
+            origins.record("cache");
             return Ok(bytes);
         }
+        let (raw, origin) = download()?;
+        atomic(path, &raw)?;
+        origins.record(origin.id());
+        *self.activity.last_download.acquire() = Some(origin);
+        Ok(raw)
+    }
+    fn download_bundle(&self, name: &str, hash: &str) -> Result<(Vec<u8>, AssetSource)> {
         ensure!(
             self.hashes.contains_key(name),
             "资源尚未同步或不存在 {name}"
@@ -662,32 +713,30 @@ impl Library {
             || {
                 let mut mirror = self.mirror.acquire();
                 if mirror.is_none() {
-                    *mirror = Some(mirror::Mirror::load(&self.dir, &self.version, true)?);
+                    *mirror = Some(Arc::new(mirror::Mirror::load(
+                        &self.dir,
+                        &self.version,
+                        true,
+                    )?));
                 }
-                Ok((
-                    mirror
-                        .as_ref()
-                        .context("缺少镜像索引")?
-                        .bundle(name, hash)?,
-                    AssetSource::MoeSekai,
-                ))
+                let client = mirror.clone().context("缺少镜像索引")?;
+                drop(mirror);
+                Ok((client.bundle(name, hash)?, AssetSource::MoeSekai))
             },
         )?;
-        atomic(&path, &raw)?;
-        self.activity.record(origin.id());
-        *self.activity.last_download.acquire() = Some(origin);
         if policy == AssetSource::Auto {
             self.measurements.acquire().used(origin);
         }
-        Ok(raw)
+        Ok((raw, origin))
     }
     fn official_bundle(&self, name: &str) -> Result<Vec<u8>> {
-        let mut guard = self.remote.acquire();
         for attempt in 0..2 {
+            let mut guard = self.remote.acquire();
             if guard.is_none() {
-                *guard = Some(Remote::open(&self.version, self.preferred)?)
+                *guard = Some(Arc::new(Remote::open(&self.version, self.preferred)?))
             }
-            let r = guard.as_ref().unwrap();
+            let r = guard.clone().unwrap();
+            drop(guard);
             let req = r.bundle_request(&self.version, name)?;
             let response = retry(|| {
                 req.try_clone()
@@ -701,7 +750,13 @@ impl Library {
                 .is_err_and(|e| e.status() == Some(reqwest::StatusCode::FORBIDDEN))
                 && attempt == 0
             {
-                *guard = None;
+                let mut guard = self.remote.acquire();
+                if guard
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &r))
+                {
+                    *guard = None;
+                }
                 continue;
             }
             let raw = response?;
@@ -784,6 +839,41 @@ pub fn import_resources(source: &Path, dir: &Path) -> Result<Library> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bundle_download_is_shared_and_origins_are_request_local() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp = tempfile::tempdir()?;
+        let lib = Library::load(temp.path(), "", "resume")?;
+        let path = temp.path().join("bundle");
+        let downloads = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| -> Result<()> {
+            let tasks = [(); 4].map(|_| {
+                scope.spawn(|| -> Result<V> {
+                    let origins = Origins::default();
+                    barrier.wait();
+                    let data = lib.cached_bundle(&path, &origins, || {
+                        downloads.fetch_add(1, Ordering::Relaxed);
+                        Ok((vec![42], AssetSource::Official))
+                    })?;
+                    assert_eq!(data, [42]);
+                    Ok(origins.list())
+                })
+            });
+            let mut hits = vec![];
+            for task in tasks {
+                hits.push(task.join().unwrap()?);
+            }
+            assert_eq!(
+                hits.iter().filter(|v| **v == json!(["official"])).count(),
+                1
+            );
+            assert_eq!(hits.iter().filter(|v| **v == json!(["cache"])).count(), 3);
+            Ok(())
+        })?;
+        assert_eq!(downloads.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
     #[test]
     fn auto_falls_back_but_explicit_asset_sources_do_not() -> Result<()> {
         let fail = || -> Result<u32> { bail!("unavailable") };

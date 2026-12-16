@@ -247,16 +247,9 @@ impl Report {
 pub(super) struct Activity {
     pub tables: Vec<String>,
     pub index: Option<&'static str>,
-    pub assets: Mutex<Vec<&'static str>>,
     pub last_download: Mutex<Option<AssetSource>>,
 }
 impl Activity {
-    pub fn record(&self, origin: &'static str) {
-        let mut current = self.assets.acquire();
-        if !current.contains(&origin) {
-            current.push(origin)
-        }
-    }
     pub fn info(&self) -> Value {
         json!({"tables":self.tables,"index":self.index,"lastDownload":*self.last_download.acquire()})
     }

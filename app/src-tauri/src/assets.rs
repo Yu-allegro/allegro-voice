@@ -1,4 +1,8 @@
-use crate::{atomic, library::Library, num, read_json, text, LockExt};
+use crate::{
+    atomic,
+    library::{Library, Origins},
+    num, read_json, text, LockExt,
+};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value as V};
 use sha1::{Digest, Sha1};
@@ -42,8 +46,18 @@ fn png(o: &StudioObject) -> Result<Vec<u8>> {
         &Default::default(),
     )?)
 }
-fn bundle(lib: &Library, name: &str) -> Result<Studio> {
-    let mut bytes = lib.bundle(name)?;
+struct Request<'a> {
+    library: &'a Library,
+    origins: Origins,
+}
+impl std::ops::Deref for Request<'_> {
+    type Target = Library;
+    fn deref(&self) -> &Library {
+        self.library
+    }
+}
+fn bundle(lib: &Request, name: &str) -> Result<Studio> {
+    let mut bytes = lib.bundle(name, &lib.origins)?;
     if bytes.starts_with(&[16, 0, 0, 0]) {
         bytes.drain(..4);
         crate::library::unmask_header(&mut bytes);
@@ -52,7 +66,7 @@ fn bundle(lib: &Library, name: &str) -> Result<Studio> {
         name,
         Region::from_bytes(bytes),
         AssetLoadOptions {
-            unity_version_override: Some("2022.3.62f2".parse()?),
+            unity_version_override: Some(crate::UNITY_VERSION.parse()?),
             ..Default::default()
         },
     )?)
@@ -112,7 +126,9 @@ fn motion(o: &StudioObject, t: &Targets, out: &Path) -> Result<()> {
     clip.write_motion3_json(false, &mut data, 32 << 20)?;
     atomic(out, &data)
 }
-fn model(lib: &Library, name: &str, dir: &Path) -> Result<Option<Targets>> {
+fn model(lib: &Request, name: &str, dir: &Path) -> Result<Option<Targets>> {
+    let lock = lib.resource_lock(dir);
+    let _guard = lock.acquire();
     let moc = dir.join("model.moc3");
     let config = dir.join("model.model3.json");
     if moc.is_file() && config.is_file() {
@@ -246,7 +262,9 @@ fn lipsync(data: &[u8]) -> Result<V> {
         output += (smoothed - output) * 0.30;
         levels.push((output * 10000.).round() / 10000.)
     }
-    Ok(json!({"v":LIPSYNC_VERSION,"fps":60,"durationSec":mono.len() as f64/rate as f64,"rms":levels}))
+    Ok(
+        json!({"v":LIPSYNC_VERSION,"fps":60,"durationSec":mono.len() as f64/rate as f64,"rms":levels}),
+    )
 }
 fn cached_lipsync(path: &Path, lip: &Path) -> Option<V> {
     if !path.is_file() {
@@ -263,13 +281,24 @@ fn cached_lipsync(path: &Path, lip: &Path) -> Option<V> {
     let _ = atomic(lip, &bytes);
     Some(data)
 }
-fn audio(lib: &Library, key: &str, cue: &str, path: &Path) -> Result<V> {
+fn audio(lib: &Request, key: &str, cue: &str, path: &Path) -> Result<V> {
+    let lock = lib.resource_lock(path);
+    let _guard = lock.acquire();
     let lip = path.with_extension("lipsync.json");
     if let Some(data) = cached_lipsync(path, &lip) {
         return Ok(data);
     }
-    let mut slot = lib.audio.acquire();
-    if slot.as_ref().is_none_or(|v| v.0 != key) {
+    let decode = lib.resource_lock(&lib.dir.join("audio").join(hash(key)));
+    let guard = decode.acquire();
+    let cached = lib
+        .audio
+        .acquire()
+        .as_ref()
+        .filter(|v| v.0 == key)
+        .map(|v| v.1.clone());
+    let tracks = if let Some(tracks) = cached {
+        tracks
+    } else {
         let studio = bundle(lib, key)?;
         let obj = studio
             .objects()
@@ -284,9 +313,11 @@ fn audio(lib: &Library, key: &str, cue: &str, path: &Path) -> Result<V> {
         let raw = obj.read_text_bytes(256 << 20)?;
         let tracks =
             cridecoder::acb::decode_acb_to_wav_to_memory_parallel(Cursor::new(raw), None, None, 4)?;
-        *slot = Some((key.into(), tracks))
-    }
-    let tracks = &slot.as_ref().unwrap().1;
+        let tracks = std::sync::Arc::new(tracks);
+        *lib.audio.acquire() = Some((key.into(), tracks.clone()));
+        tracks
+    };
+    drop(guard);
     let track = tracks
         .iter()
         .find(|t| t.name.eq_ignore_ascii_case(cue))
@@ -465,7 +496,7 @@ fn idle_names(requested: &str) -> impl Iterator<Item = String> + '_ {
     .map(move |suffix| format!("{family}-{suffix}"))
 }
 
-fn background(lib: &Library, root: &Path) -> Option<String> {
+fn background(lib: &Request, root: &Path) -> Option<String> {
     for n in [
         "area/common_bg",
         "worldmap/background/area1",
@@ -477,6 +508,8 @@ fn background(lib: &Library, root: &Path) -> Option<String> {
             &hash(n)[..10]
         );
         let path = root.join(&rel);
+        let lock = lib.resource_lock(&path);
+        let _guard = lock.acquire();
         if path.is_file() {
             return Some(rel);
         }
@@ -504,21 +537,83 @@ fn background(lib: &Library, root: &Path) -> Option<String> {
     }
     None
 }
+pub fn save_entry(lib: &Library, e: &V, out: &Path, png: Option<&str>) -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let name = format!("{}_{}", num(e, "id"), filename(text(e, "characterName")));
+    if let Some(data) = png {
+        ensure!(data.len() <= 96 * 1024 * 1024, "图片过大");
+        let bytes = STANDARD.decode(data)?;
+        ensure!(
+            bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.get(12..16) == Some(b"IHDR"),
+            "无效的 PNG 图片"
+        );
+        atomic(&out.join(format!("{name}.png")), &bytes)
+    } else {
+        let root = lib.dir.join("unpacked");
+        let wav = root.join(files(&root, e, "").wav).canonicalize()?;
+        ensure!(
+            wav.starts_with(root.join("voices").canonicalize()?)
+                && wav.extension().is_some_and(|s| s == "wav"),
+            "无效的语音路径"
+        );
+        atomic(&out.join(format!("{name}.wav")), &fs::read(wav)?)
+    }
+}
+
 pub fn prepare(lib: &Library, e: &V, costume: &str) -> Result<V> {
-    let _guard = lib.work.acquire();
-    lib.begin_entry();
+    let request = Request {
+        library: lib,
+        origins: Origins::default(),
+    };
+    let lib = &request;
     let root = lib.dir.join("unpacked");
     let f = files(&root, e, costume);
     let folder = root.join(&f.folder);
-    let mut t = model(lib, &f.model, &folder)?;
-    let keys = candidates(e, &f);
+    let wav = root.join(&f.wav);
+    let (lip, bg, body, face, warning) = std::thread::scope(|scope| -> Result<_> {
+        let voice = scope.spawn(|| audio(lib, text(e, "voiceBundleName"), &f.cue, &wav));
+        let bg = scope.spawn(|| background(lib, &root));
+        let t = model(lib, &f.model, &folder)?;
+        let (body, face, warning) = clips(lib, e, &root, &folder, &f, t)?;
+        let lip = voice
+            .join()
+            .map_err(|_| anyhow::anyhow!("语音处理失败"))??;
+        Ok((lip, bg.join().unwrap_or_default(), body, face, warning))
+    })?;
+    if warning.is_none() {
+        let lock = lib.resource_lock(&f.ready);
+        let _guard = lock.acquire();
+        let marker = serde_json::to_vec(&json!({
+            "v":2, "motion":text(e,"motion"), "expression":text(e,"expression"), "voiceBundle":e["voiceBundleName"],
+            "cue":f.cue, "motionRel":body, "exprRel":face, "bgRel":bg
+        }))?;
+        if fs::read(&f.ready).ok().as_ref() != Some(&marker) {
+            atomic(&f.ready, &marker)?;
+        }
+    }
+    Ok(json!({
+        "assetOrigins":lib.origins.list(), "entry":e, "modelBundle":f.model, "modelUrl":url(&format!("{}/model.model3.json",f.folder)),
+        "motionUrl":url(&body), "expressionUrl":face.as_deref().map(url), "motionWarning":warning,
+        "voiceUrl":url(&f.wav), "voicePath":wav, "lipSync":lip, "bgUrl":bg.as_deref().map(url)
+    }))
+}
+
+fn clips(
+    lib: &Request,
+    e: &V,
+    root: &Path,
+    folder: &Path,
+    f: &Files,
+    mut t: Option<Targets>,
+) -> Result<(String, Option<String>, Option<String>)> {
+    let keys = candidates(e, f);
     let mut loaded = std::collections::HashMap::new();
     let mut errors = vec![];
     let mut clip = |kind: &str, name: &str| -> Option<String> {
         if name.is_empty() {
             return None;
         }
-        if let Some(rel) = cached_clip(&root, &f, &keys, kind, name) {
+        if let Some(rel) = cached_clip(root, f, &keys, kind, name) {
             return Some(rel);
         }
         let name = filename(&name.to_lowercase());
@@ -546,10 +641,15 @@ pub fn prepare(lib: &Library, e: &V, costume: &str) -> Result<V> {
                 .filter_map(|o| clip_rank(&o, &name).map(|rank| (rank, o)))
                 .min_by_key(|v| v.0);
             if let Some((_, o)) = obj {
-                let rel = clip_path(&f, key, kind, &name);
+                let rel = clip_path(f, key, kind, &name);
                 let path = root.join(&rel);
+                let lock = lib.resource_lock(&path);
+                let _guard = lock.acquire();
+                if valid_clip(&path) {
+                    return Some(rel);
+                }
                 if t.is_none() {
-                    match load_targets(&folder) {
+                    match load_targets(folder) {
                         Ok(names) => t = Some(names),
                         Err(err) => {
                             errors.push(err.to_string());
@@ -593,23 +693,7 @@ pub fn prepare(lib: &Library, e: &V, costume: &str) -> Result<V> {
         problem("表情", expression)
     );
     let warning = fallback.then(|| problem("原动作", requested));
-    let wav = root.join(&f.wav);
-    let lip = audio(lib, text(e, "voiceBundleName"), &f.cue, &wav)?;
-    let bg = background(lib, &root);
-    if !fallback {
-        let marker = serde_json::to_vec(&json!({
-            "v":2, "motion":requested, "expression":expression, "voiceBundle":e["voiceBundleName"],
-            "cue":f.cue, "motionRel":body, "exprRel":face, "bgRel":bg
-        }))?;
-        if fs::read(&f.ready).ok().as_ref() != Some(&marker) {
-            atomic(&f.ready, &marker)?;
-        }
-    }
-    Ok(json!({
-        "assetOrigins":lib.entry_sources(), "entry":e, "modelBundle":f.model, "modelUrl":url(&format!("{}/model.model3.json",f.folder)),
-        "motionUrl":url(&body), "expressionUrl":face.as_deref().map(url), "motionWarning":warning,
-        "voiceUrl":url(&f.wav), "voicePath":wav, "lipSync":lip, "bgUrl":bg.as_deref().map(url)
-    }))
+    Ok((body, face, warning))
 }
 
 #[cfg(test)]
@@ -762,9 +846,56 @@ mod motion_tests {
             &rms[10..13]
         );
         for pair in rms[25..].windows(2) {
-            assert!(pair[1] <= pair[0], "release did not decay monotonically: {:?}", &rms[25..]);
+            assert!(
+                pair[1] <= pair[0],
+                "release did not decay monotonically: {:?}",
+                &rms[25..]
+            );
         }
-        assert!(*rms.last().unwrap() < 0.05, "pause did not settle: {:?}", rms.last());
+        assert!(
+            *rms.last().unwrap() < 0.05,
+            "pause did not settle: {:?}",
+            rms.last()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_prepare_and_light_exports() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let lib = Library::load(dir.path(), "", "resume")?;
+        let root = dir.path().join("unpacked");
+        let e = json!({"id":42,"characterName":"Test","modelBundleName":"model","motionBundleName":"primary","motion":"idle"});
+        let f = files(&root, &e, "");
+        for path in [
+            root.join(&f.wav),
+            root.join(&f.folder).join("model.model3.json"),
+            root.join(&f.folder).join("model.moc3"),
+        ] {
+            atomic(&path, b"fixture")?;
+        }
+        atomic(
+            &root.join(&f.wav).with_extension("lipsync.json"),
+            &serde_json::to_vec(&json!({"v":LIPSYNC_VERSION}))?,
+        )?;
+        atomic(
+            &root.join(clip_path(&f, "primary", "body", "idle")),
+            br#"{"Meta":{"Duration":1},"Curves":[{"Id":"ParamAngleX","Segments":[0,1]}]}"#,
+        )?;
+        std::thread::scope(|scope| -> Result<()> {
+            let jobs = [(); 4].map(|_| scope.spawn(|| prepare(&lib, &e, "")));
+            for job in jobs {
+                assert_eq!(job.join().unwrap()?["assetOrigins"], json!(["cache"]));
+            }
+            Ok(())
+        })?;
+        assert!(cached(&lib, &e));
+        let out = dir.path().join("out");
+        save_entry(&lib, &e, &out, None)?;
+        assert_eq!(fs::read(out.join("42_Test.wav"))?, b"fixture");
+        assert!(save_entry(&lib, &e, &out, Some("bad")).is_err());
+        save_entry(&lib,&e,&out,Some("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))?;
+        assert!(out.join("42_Test.png").is_file());
         Ok(())
     }
 

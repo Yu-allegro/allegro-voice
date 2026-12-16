@@ -172,7 +172,7 @@ onBeforeUnmount(() => {
             <div class="guide-icon"><AudioLines /></div>
             <div class="guide-copy">
               <strong>左侧语音库挑选分组</strong>
-              <p>可在「生日」与「常驻」分类间切换，支持按角色、台词或编号搜索，也可收藏常用分组。</p>
+              <p>可在「生日 / 纪念」与「日常 / 季节」分类间切换，支持按角色、台词或编号搜索，也可收藏常用分组。</p>
             </div>
           </div>
 

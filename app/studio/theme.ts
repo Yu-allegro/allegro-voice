@@ -30,3 +30,10 @@ export function themeFor(
     '--button-hover': lightButton ? '#ffffff' : '#000000',
   }
 }
+
+export const CHARACTER_AVATAR_MAX_ID = 26
+
+export function characterAvatarUrl(characterId: number): string | null {
+  if (!Number.isInteger(characterId) || characterId < 1 || characterId > CHARACTER_AVATAR_MAX_ID) return null
+  return `./game-ui/chibi/chr_${characterId}.png`
+}

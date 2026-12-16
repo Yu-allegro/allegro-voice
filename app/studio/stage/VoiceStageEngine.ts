@@ -1,3 +1,4 @@
+import { alphaPass, straightAlpha } from '../alphaPass';
 import { encodeCanvas } from './canvasEncoder';
 import { streamFrames } from './rawFrames';
 import * as PIXI from 'pixi.js';
@@ -33,7 +34,6 @@ export interface StageVisualState {
   offsetY: number;
 }
 
-const INV_ALPHA_LUT = Float32Array.from({ length: 256 }, (_, a) => (a > 0 ? 255 / a : 0));
 const PARTICLE_SPECS: readonly [kind: 'ring' | 'bokeh' | 'tri', x: number, y: number, size: number, color: string, alpha: number, speed: number, spin: number, phase: number][] = [
   ['ring', -780, -240, 120, 'rgba(242,217,245,1)', 0.22, 0.22, 0, 0.2],
   ['bokeh', -830, -350, 78, 'rgba(191,235,255,1)', 0.25, 0.28, 0, 1.4],
@@ -229,20 +229,55 @@ export class VoiceStageEngine {
   private async loadModel(prepared: PreparedEntry, seq: number): Promise<void> {
     await this.initPromise;
     if (seq !== this.loadSeq || this.destroyed) return;
-    const fetchJson = (url: string | null | undefined): Promise<Motion3JsonLike | null> =>
-      url ? fetch(url).then(r => (r.ok ? r.json() : null)).catch(() => null) : Promise.resolve(null);
+    const reuse = this.model && !this.model.destroyed && this.currentPrepared?.modelUrl === prepared.modelUrl;
+    const fetchJson = async (url?: string | null): Promise<Motion3JsonLike | null> => {
+      if (!url) return null;
+      const response = await fetch(url);
+      if (!response.ok) throw new Error('无法读取动作或表情，请重新缓存这条语音');
+      return response.json();
+    };
     const [res, background, bodyJson, faceJson] = await Promise.all([
-      fetch(prepared.modelUrl),
-      prepared.bgUrl ? PIXI.Assets.load<PIXI.Texture>(prepared.bgUrl).catch(() => null) : null,
+      reuse ? null : fetch(prepared.modelUrl),
+      prepared.bgUrl && prepared.bgUrl === this.currentPrepared?.bgUrl && this.hdBgTex
+        ? this.hdBgTex : prepared.bgUrl ? PIXI.Assets.load<PIXI.Texture>(prepared.bgUrl).catch(() => null) : null,
       fetchJson(prepared.motionUrl),
       fetchJson(prepared.expressionUrl),
     ]);
     if (seq !== this.loadSeq || this.destroyed) return;
+    if (res) await this.buildModel(prepared, seq, res);
+    if (seq !== this.loadSeq || this.destroyed || !this.model) return;
 
+    // Parallel slots delegate loadMotion to the main manager.
+    const internal = this.model.internalModel;
+    const manager = internal.motionManager;
+    this.motionSeq++;
+    for (const [group, url, data] of [
+      ['Body', prepared.motionUrl, bodyJson], ['Face', prepared.expressionUrl, faceJson],
+    ] as const) {
+      delete manager.definitions[group];
+      delete manager.motionGroups[group];
+      if (url && !data) throw Error('动作或表情数据无效');
+      if (url && data) {
+        const definition = { File: url };
+        manager.definitions[group] = [definition];
+        manager.motionGroups[group] = [manager.createMotion(data, group, definition)];
+      }
+    }
+    this.currentPrepared = prepared;
+    this.hdBgTex = background;
+    this.eyeBlinkProfile = buildEyeBlinkProfile(prepared.entry.id, bodyJson, faceJson);
+    await this.restartMotionsAtZero();
+    if (seq !== this.loadSeq || this.destroyed) return;
+    this.applyVisualState();
+    this.stepAt(0, 1 / 60, prepared.lipSync);
+  }
+
+  private async buildModel(prepared: PreparedEntry, seq: number, res: Response): Promise<void> {
     if (this.model) {
       this.modelLayer.removeChild(this.model);
       this.model.destroy({ texture: true, baseTexture: true });
       this.model = null;
+      this.currentPrepared = null;
       this.resetSimulation = undefined;
       this.eyeBlinkProfile = null;
     }
@@ -259,10 +294,7 @@ export class VoiceStageEngine {
       : null;
     delete refs.Physics;
     if (Array.isArray(refs.Textures)) refs.Textures = refs.Textures.map((t: string) => resolveAbsoluteUrl(prepared.modelUrl, t));
-    refs.Motions = {
-      ...(prepared.motionUrl ? { Body: [{ File: prepared.motionUrl }] } : {}),
-      ...(prepared.expressionUrl ? { Face: [{ File: prepared.expressionUrl }] } : {}),
-    };
+    refs.Motions = {};
     modelJson.FileReferences = refs;
     modelJson.url = prepared.modelUrl;
 
@@ -271,10 +303,7 @@ export class VoiceStageEngine {
     const rig = await physics;
     if (seq !== this.loadSeq || this.destroyed) { model.destroy({ texture: true, baseTexture: true }); return; }
 
-    this.currentPrepared = prepared;
-    this.hdBgTex = background;
     this.model = model;
-    this.eyeBlinkProfile = buildEyeBlinkProfile(prepared.entry.id, bodyJson, faceJson);
     model.anchor.set(0.5);
     this.modelBaseScale = (STAGE_LOGICAL_HEIGHT * 1.95) / Math.max(1, model.internalModel.height || 1000);
     const internal = model.internalModel;
@@ -292,7 +321,7 @@ export class VoiceStageEngine {
       if (blink) {
         blink._userTimeSeconds = blink._blinkingState = blink._nextBlinkingTime = blink._stateStartTimeSeconds = 0;
         // Only affects the fallback blink when no authored motion is active.
-        let seed = prepared.entry.id;
+        let seed = this.currentPrepared!.entry.id;
         blink.determinNextBlinkingTiming = () => {
           seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
           return blink._userTimeSeconds + (seed / 2 ** 32) * (2 * blink._blinkingIntervalSeconds - 1);
@@ -314,11 +343,6 @@ export class VoiceStageEngine {
     });
 
     this.modelLayer.addChild(model);
-    this.applyModelTransform();
-    await this.restartMotionsAtZero();
-    if (seq !== this.loadSeq || this.destroyed) return;
-    this.applyVisualState();
-    this.stepAt(0, 1 / 60, prepared.lipSync);
   }
 
   async restartMotionsAtZero(): Promise<void> {
@@ -490,6 +514,22 @@ export class VoiceStageEngine {
     if (!this.destroyed) this.app.render();
   }
 
+  capturePng(): string {
+    const { width, height } = this.visualState.viewport;
+    try {
+      this.resizeStage(width, height);
+      this.renderFrame();
+      const gl = (this.app.renderer as PIXI.Renderer).gl;
+      if (gl.isContextLost() || gl.drawingBufferWidth !== width || gl.drawingBufferHeight !== height)
+        throw Error('无法读取完整画面，请降低分辨率后重试');
+      // Canvas serialization converts premultiplied pixels to straight PNG alpha.
+      return (this.app.view as HTMLCanvasElement).toDataURL('image/png').split(',')[1];
+    } finally {
+      this.resizePreview();
+      this.renderFrame();
+    }
+  }
+
   async exportFrames(opts: {
     width: number; height: number; fps: number; totalFrames: number; lipSync: LipSyncData;
     unpremultiplyAlpha: boolean; onProgress: (frame: number, total: number) => void;
@@ -503,7 +543,7 @@ export class VoiceStageEngine {
     const frameBytes = width * height * 4;
     const batchSize = Math.max(1, Math.floor((32 * 1024 * 1024) / frameBytes));
     this.resizeStage(width, height);
-
+    let pass: ReturnType<typeof alphaPass>;
     try {
       await this.restartMotionsAtZero();
       const dtSec = 1 / fps;
@@ -516,24 +556,17 @@ export class VoiceStageEngine {
         await encodeCanvas(this.app.view as HTMLCanvasElement, opts.codec, totalFrames, draw, isCancelled, onBatch, onProgress, opts.transform);
         return;
       }
+      if (unpremultiplyAlpha) pass = alphaPass(width, height);
       const read = (f: number, singleBuf: Uint8Array) => {
         draw(f);
+        if (pass) {
+          if (pass.read(this.app.view as HTMLCanvasElement, singleBuf)) return;
+          pass.close();
+          pass = undefined;
+        }
         gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, singleBuf);
         if (gl.getError() !== gl.NO_ERROR) throw Error('显卡读取画面失败，请降低分辨率后重试');
-        if (unpremultiplyAlpha) {
-          for (let i = 0; i < frameBytes; i += 4) {
-            const a = singleBuf[i + 3];
-            if (a > 0 && a < 255) {
-              const inv = INV_ALPHA_LUT[a];
-              const r = (singleBuf[i] * inv + 0.5) | 0;
-              const g = (singleBuf[i + 1] * inv + 0.5) | 0;
-              const b = (singleBuf[i + 2] * inv + 0.5) | 0;
-              singleBuf[i] = r > 255 ? 255 : r;
-              singleBuf[i + 1] = g > 255 ? 255 : g;
-              singleBuf[i + 2] = b > 255 ? 255 : b;
-            }
-          }
-        }
+        if (unpremultiplyAlpha) straightAlpha(singleBuf, width);
       };
       if (opts.slots) {
         await streamFrames(opts.slots, totalFrames, read, onBatch, isCancelled, onProgress);
@@ -552,6 +585,7 @@ export class VoiceStageEngine {
         }
       }
     } finally {
+      pass?.close();
       this.resizePreview();
       this.renderFrame();
     }

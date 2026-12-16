@@ -1,10 +1,15 @@
 import { expect, it, vi } from 'vitest'
+import type { PreparedEntry } from '../lib/types'
+import { straightAlpha } from '../alphaPass'
 import { VoiceStageEngine } from './VoiceStageEngine'
 
 const fromURL = vi.hoisted(() => vi.fn())
 vi.mock('@pixi/unsafe-eval', () => ({}))
 vi.mock('pixi.js', () => ({ Texture: { fromURL } }))
-vi.mock('@sekai-world/pixi-live2d-display-mulmotion/cubism4', () => ({}))
+const from = vi.hoisted(() => vi.fn())
+vi.mock('@sekai-world/pixi-live2d-display-mulmotion/cubism4', () => ({
+  Live2DModel: { from }, Live2DFactory: { findRuntime: () => undefined }, MotionPriority: { FORCE: 3 },
+}))
 
 it('recovers after a bad background and ignores its URL outside custom mode', async () => {
   const renderFrame = vi.fn()
@@ -30,4 +35,81 @@ it('seeks within the first frame without advancing the clock below zero', async 
   await engine.seekTo(0.01)
   expect(model.elapsedTime).toBe(0)
   expect(stepAt).toHaveBeenCalledWith(0.01, 0.01, {})
+})
+
+it('reuses the model, replaces decoded body and face slots and releases changed models', async () => {
+  const fetchFile = vi.fn(async (url: string) => ({ ok: true, json: async () => ({ url }) }))
+  vi.stubGlobal('fetch', fetchFile)
+  const makeModel = () => {
+    const core = { parameters: { values: new Float32Array(1) }, parts: { opacities: new Float32Array(1) } }
+    return {
+      destroy: vi.fn(), anchor: { set: vi.fn() }, stopMotions: vi.fn(),
+      parallelMotion: vi.fn(async (list: unknown[]) => list.map(() => true)),
+      internalModel: {
+        coreModel: { getModel: () => core, saveParameters: vi.fn() }, breath: {}, on: vi.fn(),
+        parallelMotionManager: [], motionManager: {
+          definitions: {}, motionGroups: {}, createMotion: (data: unknown) => data,
+        },
+      },
+    }
+  }
+  const first = makeModel(), second = makeModel()
+  from.mockResolvedValueOnce(first).mockResolvedValueOnce(second)
+  const engine: VoiceStageEngine = Object.assign(Object.create(VoiceStageEngine.prototype), {
+    loadSeq: 0, motionSeq: 0, loading: Promise.resolve(), stepAt: vi.fn(), applyVisualState: vi.fn(),
+    modelLayer: { addChild: vi.fn(), removeChild: vi.fn() },
+  })
+  const entry = (id: number, modelUrl: string, expressionUrl?: string) =>
+    ({ entry: { id }, modelUrl, motionUrl: 'body' + id, expressionUrl, lipSync: {} }) as PreparedEntry
+  try {
+    await engine.loadEntry(entry(1, 'a', 'happy'))
+    await engine.loadEntry(entry(2, 'a', 'sad'))
+    expect(from).toHaveBeenCalledOnce()
+    expect(first.destroy).not.toHaveBeenCalled()
+    const manager = first.internalModel.motionManager
+    expect(manager.motionGroups).toEqual({ Body: [{ url: 'body2' }], Face: [{ url: 'sad' }] })
+    expect(manager.definitions).toEqual({ Body: [{ File: 'body2' }], Face: [{ File: 'sad' }] })
+    expect(fetchFile).toHaveBeenCalledTimes(5)
+    await engine.loadEntry(entry(3, 'a'))
+    expect(manager.motionGroups).toEqual({ Body: [{ url: 'body3' }] })
+    await engine.loadEntry(entry(4, 'b'))
+    expect(first.destroy).toHaveBeenCalledWith({ texture: true, baseTexture: true })
+    expect(from).toHaveBeenCalledTimes(2)
+    expect(second.parallelMotion).toHaveBeenCalledOnce()
+  } finally { vi.unstubAllGlobals() }
+})
+
+it('flips rows and preserves straight transparent, translucent and opaque pixels', () => {
+  const bytes = Uint8Array.of(20, 40, 60, 255, 64, 32, 128, 128, 1, 2, 3, 0)
+  straightAlpha(bytes, 1)
+  expect([...bytes]).toEqual([0, 0, 0, 0, 128, 64, 255, 128, 20, 40, 60, 255])
+})
+
+const mockPass = vi.hoisted(() => vi.fn())
+vi.mock('../canvasPass', () => ({ canvasPass: mockPass }))
+
+it.each(['lost', 'cancel', 'error'])('releases the alpha context on %s', async mode => {
+  const close = vi.fn()
+  const gpu = {
+    getError: () => 0, NO_ERROR: 0, isContextLost: () => mode === 'lost', readPixels: vi.fn(),
+  }
+  mockPass.mockReturnValueOnce({ convert: vi.fn(), close, gl: gpu })
+  const gl = { ...gpu, isContextLost: () => false, drawingBufferWidth: 1, drawingBufferHeight: 1,
+    readPixels: vi.fn((...args: unknown[]) => (args[6] as Uint8Array).set([64, 0, 0, 128])) }
+  const engine: VoiceStageEngine = Object.assign(Object.create(VoiceStageEngine.prototype), {
+    app: { renderer: { gl }, view: {} }, resizeStage: vi.fn(), resizePreview: vi.fn(),
+    stepAt: vi.fn(), restartMotionsAtZero: vi.fn(), renderFrame: vi.fn(),
+  })
+  const result = engine.exportFrames({
+    width: 1, height: 1, fps: 30, totalFrames: 1, lipSync: { rms: [], durationSec: 1, fps: 60 },
+    unpremultiplyAlpha: true, onProgress: vi.fn(), isCancelled: () => mode === 'cancel',
+    onBatch: async bytes => {
+      if (mode === 'error') throw Error('pipe')
+      expect([...bytes]).toEqual([128, 0, 0, 128])
+    },
+  })
+  if (mode === 'error') await expect(result).rejects.toThrow('pipe')
+  else await result
+  expect(gl.readPixels).toHaveBeenCalledTimes(mode === 'lost' ? 1 : 0)
+  expect(close).toHaveBeenCalledOnce()
 })

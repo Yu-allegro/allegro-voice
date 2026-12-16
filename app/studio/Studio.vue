@@ -27,6 +27,7 @@ import {
   CircleHelp,
 } from 'lucide-vue-next'
 import type { CatalogData, VoiceEntry, VoiceGroup, BackgroundPreset, ExportFormat } from './lib/types'
+import { frameId } from './lib/frames'
 import { call, invoke, pick, catalog, ext, frames, type Info, type Config } from './native'
 import { usePlayer } from './player'
 import { normalizeTail } from './lib/inputs'
@@ -39,6 +40,15 @@ import Transport from './Transport.vue'
 import { useUpdates } from './updates'
 import { themeFor } from './theme'
 import { markOnboardingSeen, shouldShowOnboarding } from './onboarding'
+import {
+  buildCatalogSearchIndex,
+  entryMatchesCombined,
+  entryMatchesFilters,
+  entryMatchesInGroup,
+  groupMatches,
+  highlightSegments,
+  tokenizeQuery,
+} from './lib/search'
 const { info } = defineProps<{ info: Info }>()
 const notice = ref(''),
   error = ref(false)
@@ -75,7 +85,7 @@ const {
   clear,
 } = player
 const data = shallowRef<CatalogData>(),
-  cfg = ref<Config>({ masterSource: 'moesekai', assetSource: 'auto', ffmpegPath: '', localServerDir: '', outputDir: info.defaultOutputDir }),
+  cfg = ref<Config>({ manualMaster: false, masterSource: 'moesekai', assetSource: 'auto', ffmpegPath: '', localServerDir: '', outputDir: info.defaultOutputDir }),
   working = ref(false),
   picking = ref(false),
   volume = ref(1),
@@ -88,7 +98,22 @@ const dark = ref(localStorage.theme === 'dark'),
   muted = ref(false),
   tab = ref<'birthdayGroups' | 'otherGroups'>('birthdayGroups'),
   q = ref(''),
-  favOnly = ref(false)
+  favOnly = ref(false),
+  characterFilter = ref<number | null>(null),
+  unitFilter = ref<string | null>(null),
+  matchOnly = ref(false),
+  cachedOnly = ref(false)
+const sidebarRef = ref<InstanceType<typeof LibrarySidebar>>()
+const searchIndex = computed(() => buildCatalogSearchIndex(data.value))
+const queryTokens = computed(() => tokenizeQuery(q.value))
+const hasQuery = computed(() => queryTokens.value.length > 0)
+const activeFilters = computed(() => ({ characterId: characterFilter.value, unit: unitFilter.value }))
+const filtered = computed(() => characterFilter.value !== null || unitFilter.value !== null)
+const hasCriteria = computed(() => filtered.value || hasQuery.value)
+watch(activeFilters, () => { matchOnly.value = filtered.value })
+watch(hasCriteria, (active) => {
+  if (!active) matchOnly.value = false
+})
 const group = shallowRef<VoiceGroup>(),
   entry = shallowRef<VoiceEntry>(),
   cached = ref(new Set<number>()),
@@ -98,10 +123,10 @@ const group = shallowRef<VoiceGroup>(),
 const theme = computed(() => themeFor(group.value, entry.value, dark.value))
 const costumes = computed(() => data.value?.costumesByChar[entry.value?.characterId || 0] || [])
 const lock = computed(() => !!busy.value || syncing.value || installing.value || picking.value || settings.value || onboarding.value)
-const preset = ref(info.smoke ? 0 : Number(localStorage.voiceFrame) || 0),
-  viewport = computed(() => frames[preset.value] || frames[0]),
+const preset = ref(frameId(info.smoke ? undefined : localStorage.voiceFrame)),
+  viewport = computed(() => frames.find(f => f.id === preset.value) || frames[0]),
   bubble = ref(''),
-  showBubble = ref(preset.value !== 4),
+  showBubble = ref<boolean>(viewport.value.defaultShowBubble),
   bg = ref<BackgroundPreset>('archive'),
   custom = ref<string | null>(null),
   zoom = ref(1.2),
@@ -142,15 +167,16 @@ const visual = computed(() => ({
   customBgDataUrl: custom.value,
 }))
 function reset() {
-  zoom.value = preset.value === 4 ? 1.09 : 1.2
+  zoom.value = viewport.value.defaultZoom
   x.value = 0
-  y.value = preset.value === 4 ? 12 : 0
+  y.value = viewport.value.defaultOffsetY
 }
 reset()
+if (!info.smoke) localStorage.voiceFrame = preset.value
 watch(preset, (a, b) => {
   if (!info.smoke) localStorage.voiceFrame = a
-  if (a === 4 || b === 4) {
-    showBubble.value = a !== 4
+  if (a === 'birthday_16_25' || b === 'birthday_16_25') {
+    showBubble.value = viewport.value.defaultShowBubble
     reset()
   }
 })
@@ -198,14 +224,31 @@ async function select(e: VoiceEntry, auto = true, costume = '') {
   } else if (defaultModel) cached.value.add(e.id)
 }
 function skip(sign: number) {
-  const items = group.value?.entries
+  const rows = takesRows.value
+  const items = rows.map((r) => r.entry)
   if (items?.length)
     void select(items[(items.findIndex((e) => e.id === entry.value?.id) + sign + items.length) % items.length])
 }
 function matches(e: VoiceEntry) {
-  const query = q.value.trim().toLowerCase()
-  return !!query && (e.speakerLabel + e.serif + e.voice + e.id).toLowerCase().includes(query)
+  if (!group.value) return false
+  if (filtered.value) return entryMatchesCombined(searchIndex.value, group.value, e, queryTokens.value, activeFilters.value)
+  return entryMatchesInGroup(searchIndex.value, group.value, e, queryTokens.value)
 }
+const matchedTakesCount = computed(
+  () => (group.value?.entries || []).filter((e) => matches(e)).length,
+)
+const takesRows = computed(() => {
+  const list = group.value?.entries || []
+  const rows: { entry: VoiceEntry; index: number; isMatch: boolean }[] = []
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i]
+    const isMatch = matches(e)
+    if (matchOnly.value && hasCriteria.value && !isMatch) continue
+    if (cachedOnly.value && !cached.value.has(e.id)) continue
+    rows.push({ entry: e, index: i, isMatch })
+  }
+  return rows
+})
 async function choose(g: VoiceGroup, auto = true, id?: number) {
   if (lock.value) return
   const revision = ++selection
@@ -213,14 +256,49 @@ async function choose(g: VoiceGroup, auto = true, id?: number) {
   group.value = g
   entry.value = undefined
   cached.value = new Set()
+  const hasActiveFilters = characterFilter.value !== null || unitFilter.value !== null
   const e =
     g.entries.find((e) => e.id === id) ||
-    g.entries.find(matches) ||
+    g.entries.find(
+      (e) =>
+        entryMatchesInGroup(searchIndex.value, g, e, queryTokens.value) &&
+        entryMatchesFilters(e, activeFilters.value),
+    ) ||
+    (hasActiveFilters ? g.entries.find((e) => entryMatchesFilters(e, activeFilters.value)) : undefined) ||
+    g.entries.find((e) => entryMatchesInGroup(searchIndex.value, g, e, queryTokens.value)) ||
     g.entries[0]
   const ids = call<number[]>('cache', { groupKey: g.key }).catch(() => [])
   if (e) await select(e, auto)
   const loaded = await ids
   if (selection === revision) for (const id of loaded) cached.value.add(id)
+}
+async function chooseEntry(g: VoiceGroup, e: VoiceEntry) {
+  if (lock.value) return
+  if (group.value?.key === g.key) {
+    await select(e, true)
+    return
+  }
+  await choose(g, true, e.id)
+}
+async function jumpNextMatch() {
+  if (lock.value) return
+  const hits = (group.value?.entries || []).filter((e) => matches(e))
+  if (hits.length > 0) {
+    const idx = hits.findIndex((e) => e.id === entry.value?.id)
+    const next = hits[(idx + 1) % hits.length]
+    await select(next, true)
+    return
+  }
+  if (!hasQuery.value || !data.value) return
+  const primary = tab.value === 'birthdayGroups' ? data.value.birthdayGroups : data.value.otherGroups
+  const secondary = tab.value === 'birthdayGroups' ? data.value.otherGroups : data.value.birthdayGroups
+  const target =
+    primary.find((g) => groupMatches(searchIndex.value, g, queryTokens.value, activeFilters.value)) ||
+    secondary.find((g) => groupMatches(searchIndex.value, g, queryTokens.value, activeFilters.value))
+  if (target) {
+    tab.value = target.isBirthday ? 'birthdayGroups' : 'otherGroups'
+    await choose(target, true)
+  }
 }
 async function refresh(mode?: string) {
   if (busy.value) return
@@ -249,6 +327,10 @@ async function refresh(mode?: string) {
     tab.value = g.isBirthday ? 'birthdayGroups' : 'otherGroups'
     q.value = ''
     favOnly.value = false
+    characterFilter.value = null
+    unitFilter.value = null
+    matchOnly.value = false
+    cachedOnly.value = false
     if (mode) tell('语音库已更新')
     if (!info.smoke) await choose(g, false, preferred)
   } catch (e) {
@@ -329,7 +411,19 @@ function move(e: PointerEvent) {
   drag.x = e.clientX
   drag.y = e.clientY
 }
-const { job, cancelJob, progress, cancel, resumeAt, changes, needsImage, resumeLabel, detail, failures, temporary } =
+async function saveCurrent(format: 'wav' | 'png') {
+  if (lock.value || loading.value || !item.value || !engine.value) return
+  picking.value = true
+  try {
+    if (format === 'png') await engine.value.setVisualState(visual.value)
+    const png = format === 'png' ? engine.value.capturePng() : undefined
+    await call('save_' + format, { entryId: item.value.entry.id, outputDir: cfg.value.outputDir, png })
+    tell('已保存到输出目录 · ' + format.toUpperCase())
+  } catch (err) { fail(err) }
+  finally { picking.value = false }
+}
+
+const { job, cancelJob, progress, cancel, resumeAt, changes, needsImage, resumeLabel, detail, failures, temporary, cleanTemporary } =
   useExportJob({ info, player, group, data, cfg, cached, lock, right, busy, visual, customHash, options, tell })
 async function copyFailures() {
   try {
@@ -338,6 +432,13 @@ async function copyFailures() {
   } catch { fail('请选中失败清单，按 Ctrl+C 复制') }
 }
 function key(e: KeyboardEvent) {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'f') {
+    if (installing.value || working.value || onboarding.value || settings.value) return
+    e.preventDefault()
+    left.value = true
+    void nextTick(() => sidebarRef.value?.focusSearch())
+    return
+  }
   if (installing.value || working.value || onboarding.value || e.ctrlKey || e.altKey || e.metaKey) return
   if (e.key === 'Escape') {
     settings.value = false
@@ -346,10 +447,16 @@ function key(e: KeyboardEvent) {
   if (
     settings.value ||
     lock.value ||
-    loading.value ||
+    (loading.value && e.key !== 'ArrowUp' && e.key !== 'ArrowDown') ||
     (e.target as HTMLElement).matches('textarea,input,select,button:focus-visible')
   )
     return
+  if (!e.repeat && e.key === '/') {
+    e.preventDefault()
+    left.value = true
+    void nextTick(() => sidebarRef.value?.focusSearch())
+    return
+  }
   if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
     e.preventDefault()
     skip(e.key === 'ArrowUp' ? -1 : 1)
@@ -419,7 +526,7 @@ onBeforeUnmount(() => {
       <strong class="brand">Allegro <b>Voice</b></strong
       ><small class="version" :title="info.softwareRendering ? 'WARP 通过 CPU 渲染舞台' : ''">{{ info.shellVersion }}{{ info.softwareRendering ? ' · 软件渲染' : '' }}</small>
       <span class="spacer" />
-      <button class="border" title="配置公开数据源与本地快照" :disabled="lock" @click="openSources">
+      <button class="border" aria-label="数据来源" title="配置公开数据源与本地快照" :disabled="lock" @click="openSources">
         <Database />数据来源
       </button>
       <div class="switch source-switch" role="group" aria-label="数据源">
@@ -453,8 +560,24 @@ onBeforeUnmount(() => {
       </button>
     </header>
     <div class="workspace">
-      <LibrarySidebar v-show="left" v-model:q="q" v-model:tab="tab" v-model:fav-only="favOnly"
-        :data="data" :group="group" :lock="lock" :syncing="syncing" @choose="choose" />
+      <LibrarySidebar
+        ref="sidebarRef"
+        v-show="left"
+        v-model:q="q"
+        v-model:tab="tab"
+        v-model:fav-only="favOnly"
+        v-model:character-id="characterFilter"
+        v-model:unit="unitFilter"
+        :data="data"
+        :group="group"
+        :index="searchIndex"
+        :active-entry-id="entry?.id"
+        :lock="lock"
+        :syncing="syncing"
+        @choose="choose"
+        @choose-entry="chooseEntry"
+        @next-match="jumpNextMatch"
+      />
       <main>
         <div class="bar">
           <button :class="{ on: left }" title="语音库" @click="left = !left"><PanelLeft /></button
@@ -554,7 +677,41 @@ onBeforeUnmount(() => {
           <div class="line">
             <MessageSquareText />
             <h2>台词</h2>
-            <small>{{ group?.entries.length || 0 }} 条</small><span class="spacer" />
+            <small>{{
+              hasCriteria
+                ? `命中 ${matchedTakesCount} / ${group?.entries.length || 0} 条`
+                : `${group?.entries.length || 0} 条`
+            }}</small>
+            <button
+              v-if="group && hasCriteria"
+              class="chip-btn"
+              :class="{ on: matchOnly }"
+              :aria-pressed="matchOnly"
+              title="仅显示符合筛选和搜索条件的台词"
+              @click="matchOnly = !matchOnly"
+            >
+              {{ matchOnly ? '查看全部' : '仅看命中' }}
+            </button>
+            <button
+              v-if="group && hasCriteria && matchedTakesCount > 1"
+              class="chip-btn"
+              :disabled="lock"
+              title="跳到下一条命中台词（Enter）"
+              @click="jumpNextMatch"
+            >
+              下一条
+            </button>
+            <button
+              v-if="group"
+              class="chip-btn"
+              :class="{ on: cachedOnly }"
+              :aria-pressed="cachedOnly"
+              title="仅显示当前分组中已缓存到本地的台词"
+              @click="cachedOnly = !cachedOnly"
+            >
+              仅看已缓存
+            </button>
+            <span class="spacer" />
             <button :disabled="!group || lock || loading" @click="job('cache')">
               <CloudDownload />缓存整组 {{ cached.size }} / {{ group?.entries.length || 0 }}
             </button>
@@ -562,22 +719,46 @@ onBeforeUnmount(() => {
           </div>
           <div ref="entries" class="scroll rows">
             <button
-              v-for="(e, i) in group?.entries"
-              :key="e.id"
-              v-memo="[e, i, entry?.id === e.id, playing && e.id === entry?.id, cached.has(e.id), lock, q]"
-              :class="['take', { selected: entry?.id === e.id, match: matches(e) }]"
+              v-for="row in takesRows"
+              :key="row.entry.id"
+              v-memo="[
+                row.entry,
+                row.index,
+                row.isMatch,
+                entry?.id === row.entry.id,
+                playing && row.entry.id === entry?.id,
+                cached.has(row.entry.id),
+                lock,
+                q, characterFilter, unitFilter,
+              ]"
+              :class="['take', { selected: entry?.id === row.entry.id, match: row.isMatch }]"
               :disabled="lock"
-              :title="e.serif"
-              @click="select(e)"
+              :title="row.entry.serif"
+              @click="select(row.entry)"
             >
-              <AudioLines v-if="playing && e.id === entry?.id" /><small v-else>{{
-                String(i + 1).padStart(2, '0')
+              <AudioLines v-if="playing && row.entry.id === entry?.id" /><small v-else>{{
+                String(row.index + 1).padStart(2, '0')
               }}</small
-              ><i :style="{ background: e.accentColor }" /><b class="truncate">{{ e.speakerLabel }}</b
-              ><span class="truncate">{{ e.serif.replaceAll('\n', ' ') }}</span
-              ><Check v-if="cached.has(e.id)" />
+              ><i :style="{ background: row.entry.accentColor }" /><b class="truncate">
+                <template v-for="(seg, idx) in highlightSegments(row.entry.speakerLabel, queryTokens)" :key="idx">
+                  <mark v-if="seg.hit">{{ seg.text }}</mark>
+                  <template v-else>{{ seg.text }}</template>
+                </template> </b
+              ><span class="truncate">
+                <template
+                  v-for="(seg, idx) in highlightSegments(row.entry.serif.replace(/\r?\n/g, ' '), queryTokens)"
+                  :key="idx"
+                >
+                  <mark v-if="seg.hit">{{ seg.text }}</mark>
+                  <template v-else>{{ seg.text }}</template>
+                </template> </span
+              ><Check v-if="cached.has(row.entry.id)" />
             </button>
             <p v-if="!group" class="hint">选中分组后，在这里切换说话人和台词。</p>
+            <div v-else-if="!takesRows.length" class="hint takes-empty">
+              <span>当前筛选条件下没有可显示的台词</span>
+              <button class="chip-btn" @click="matchOnly = false; cachedOnly = false">显示全部台词</button>
+            </div>
           </div>
         </section>
       </main>
@@ -589,10 +770,10 @@ onBeforeUnmount(() => {
           <fieldset :disabled="lock">
             <div class="line">
               <Clapperboard />
-              <h2>视频导出</h2>
+              <h2>导出</h2>
               <span class="spacer" /><button
                 title="打开输出目录"
-                @click="invoke('open_dir', { path: cfg.outputDir }).catch(fail)"
+                @click="invoke('open_dir', { target: 'output' }).catch(fail)"
               >
                 <FolderOpen />
               </button>
@@ -639,12 +820,16 @@ onBeforeUnmount(() => {
             <label v-if="options.format === 'mp4'" class="check"
               ><input type="checkbox" v-model="options.hardware" />优先使用硬件编码</label
             ><small v-else>自动使用透明背景 · {{ options.format === 'mov_alpha' ? 'ProRes 4444' : 'VP9' }}</small>
+            <div class="line">
+              <button class="border" :disabled="!item || loading" @click="saveCurrent('wav')">保存语音 WAV</button>
+              <button class="border" :disabled="!item || loading" @click="saveCurrent('png')">保存画面 PNG</button>
+            </div>
             <button class="path" :title="cfg.outputDir" @click="openSettings">
               <span class="truncate">{{ cfg.outputDir }}</span><ChevronDown />
             </button>
           </fieldset>
           <section v-if="failures.length || temporary" class="report">
-            <small v-if="temporary">{{ temporary }}</small>
+            <small v-if="temporary">{{ temporary }} <button :disabled="lock" @click="cleanTemporary">清理残留文件</button></small>
             <template v-if="failures.length">
               <strong>失败清单 · {{ failures.length }} 条</strong>
               <textarea readonly aria-label="失败清单" rows="4" :value="failures.join('\n')" @focus="($event.target as HTMLTextAreaElement).select()" />
@@ -673,7 +858,7 @@ onBeforeUnmount(() => {
               @click="select(entry, false, item.modelBundle)"
             ><RefreshCw />重试原动作</button>
             <button v-else class="primary" :disabled="!item || lock || loading" @click="job('one')">
-              <Download />导出当前语音</button
+              <Download />导出当前视频</button
             ><button class="border" :disabled="!group || lock || loading" @click="job('all')">
               导出整组
             </button>

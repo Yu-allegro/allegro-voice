@@ -383,6 +383,69 @@ main {
 .search button {
   padding: 0;
 }
+.search .kbd {
+  font: 10px/1.2 'Segoe UI Variable', 'Segoe UI', sans-serif;
+  padding: 2px 5px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--muted);
+  flex: none;
+  letter-spacing: 0.02em;
+}
+.filter-btn {
+  position: relative;
+}
+.filter-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--a);
+  box-shadow: 0 0 0 1.5px var(--paper);
+}
+.filters {
+  margin: 8px 15px 0;
+  padding: 8px;
+  border-radius: 10px;
+  background: var(--field);
+  border: 1px solid var(--line);
+  display: grid;
+  gap: 6px;
+}
+.filters select {
+  width: 100%;
+  padding: 5px 8px;
+  font-size: 12px;
+  background: var(--paper);
+}
+.filter-reset {
+  justify-self: end;
+  padding: 3px 8px;
+  font-size: 11.5px;
+  color: var(--a);
+}
+.active-filters {
+  margin: 8px 15px 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.filter-chip {
+  padding: 2px 7px;
+  font-size: 11.5px;
+  border-radius: 999px;
+  background: var(--soft);
+  color: var(--a);
+  border: 1px solid color-mix(in srgb, var(--character) 24%, transparent);
+  gap: 4px;
+}
+.filter-chip svg {
+  width: 12px;
+  height: 12px;
+}
 .switch {
   --columns: 2;
   display: grid;
@@ -431,6 +494,42 @@ main {
 .library .switch {
   margin: 13px 15px;
 }
+.tab-badge {
+  font-size: 10.5px;
+  line-height: 1.35;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  color: var(--muted);
+}
+.switch button[aria-pressed=true] .tab-badge {
+  background: color-mix(in srgb, var(--character) 20%, transparent);
+  color: var(--a);
+}
+.view-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  margin: -5px 15px 10px;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--field);
+  border: 1px solid var(--line);
+}
+.view-switch button {
+  padding: 4px 6px;
+  font-size: 11.5px;
+  border-radius: 7px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.view-switch button[aria-pressed=true] {
+  background: var(--paper);
+  color: var(--a);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(18, 28, 48, 0.08);
+}
 .scroll {
   overflow: auto;
   min-height: 0;
@@ -457,7 +556,7 @@ main {
 }
 .group button:first-child {
   flex: 1;
-  padding: 12px 9px;
+  padding: 10px 9px;
   justify-content: flex-start;
   text-align: left;
   gap: 11px;
@@ -467,22 +566,50 @@ main {
   background: transparent;
 }
 .disc {
-  height: 34px;
-  width: 34px;
+  height: 38px;
+  width: 38px;
   flex: none;
   border-radius: 50%;
-  background: color-mix(in srgb, var(--tint) 26%, var(--paper));
+  background: color-mix(in srgb, var(--tint) 24%, var(--paper));
   color: color-mix(in srgb, var(--tint) 60%, var(--ink));
   display: grid;
   place-items: center;
+  position: relative;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tint) 28%, transparent);
+  transition:
+    background 160ms var(--ease-out),
+    box-shadow 160ms var(--ease-out),
+    transform 160ms var(--ease-out);
+}
+.disc.avatar {
+  overflow: visible;
+}
+.disc img {
+  width: 36px;
+  height: 36px;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+  transform: translateY(-1px);
+  filter: drop-shadow(0 1px 1px rgb(15 23 42 / 0.1));
+}
+.group:hover .disc.avatar {
+  transform: scale(1.04);
 }
 .disc svg {
   width: 16px;
   stroke-width: 2;
 }
-.group.selected .disc {
+.group.selected .disc:not(.avatar) {
   background: var(--tint);
   color: var(--button-ink);
+  box-shadow: none;
+}
+.group.selected .disc.avatar {
+  background: color-mix(in srgb, var(--tint) 36%, var(--paper));
+  box-shadow:
+    0 0 0 2px var(--paper),
+    0 0 0 3.5px color-mix(in srgb, var(--tint) 82%, var(--ink));
 }
 .grouptext {
   display: grid;
@@ -512,6 +639,74 @@ main {
   padding: 24px;
   text-align: center;
   line-height: 1.9;
+}
+.hint.compact {
+  padding: 10px 14px 6px;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+.disc.mini {
+  width: 28px;
+  height: 28px;
+}
+.disc.mini img {
+  width: 26px;
+  height: 26px;
+}
+.disc.mini svg {
+  width: 13px;
+}
+.hit-item {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  text-align: left;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  margin: 2px 0;
+  white-space: normal;
+  color: var(--ink);
+}
+.hit-item:not(:disabled):hover {
+  background: var(--field);
+}
+.hit-item.selected {
+  background: color-mix(in srgb, var(--tint) 13%, var(--paper));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tint) 24%, transparent);
+}
+.hit-body {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.hit-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.hit-head b {
+  font-size: 12.5px;
+  color: var(--ink);
+  flex: none;
+  max-width: 48%;
+}
+.hit-head small {
+  font-size: 11px;
+  color: var(--muted);
+  flex: 1;
+}
+.hit-snippet {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 footer {
   border-top: 1px solid var(--line);
@@ -770,9 +965,31 @@ time {
 }
 .takes .line {
   margin: 10px 18px 6px;
+  flex-wrap: wrap;
+  row-gap: 6px;
 }
 .takes .line button {
   font-size: 12px;
+}
+.takes .chip-btn {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  border: 1px solid var(--line);
+  background: var(--field);
+  color: var(--muted);
+}
+.takes .chip-btn.on {
+  background: var(--soft);
+  color: var(--a);
+  border-color: color-mix(in srgb, var(--character) 32%, transparent);
+  font-weight: 600;
+}
+.takes-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
 }
 .rows {
   padding: 0 10px 10px;
@@ -798,15 +1015,30 @@ time {
   width: 7px;
   border-radius: 50%;
 }
-.take.match span, .take.match b {
-  background: color-mix(in srgb, #ffca45 32%, transparent);
-  border-radius: 4px;
+.take.match {
+  background: color-mix(in srgb, #ffca45 10%, transparent);
+}
+.take.match b,
+.take.match span {
   color: var(--ink);
 }
 .take.selected {
   background: var(--soft);
   color: var(--a);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--character) 24%, transparent);
+}
+.take.selected.match {
+  background: color-mix(in srgb, var(--character) 16%, var(--paper));
+}
+mark {
+  background: color-mix(in srgb, #ffca45 46%, transparent);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+.studio.dark mark {
+  background: color-mix(in srgb, #ffca45 32%, transparent);
+  color: #fff6d6;
 }
 .take svg {
   color: var(--a);

@@ -34,6 +34,17 @@ export function useExportJob(ctx: Context) {
   const checkpoint = shallowRef(info.checkpoint)
   const progress = ref(0), cancel = ref(false), detail = ref(''), failures = ref<string[]>([])
   const temporary = ref('')
+  let temporaryDir = ''
+  async function cleanTemporary() {
+    if (lock.value || !temporary.value) return
+    busy.value = '清理中'
+    try {
+      const count = await call<number>('clean_temporary', { outputDir: temporaryDir })
+      temporary.value = ''
+      tell('已清理 ' + count + ' 个残留文件')
+    } catch (e) { tell(String(e), true) }
+    finally { busy.value = '' }
+  }
   const resumeAt = computed(() => resumeIndex(checkpoint.value, group.value, cfg.value.outputDir,
     options.format, data.value?.status.dataVersion || ''))
   const current = computed<BatchSettings>(() => {
@@ -100,14 +111,39 @@ export function useExportJob(ctx: Context) {
       if (video) {
         stage = await player.ensureStage()
         const count = await call<number>('temporary', { outputDir: out })
-        if (count) temporary.value = '输出目录有 ' + count + ' 个 .voice-*.tmp.* 临时文件，请确认没有其他任务后手动清理。'
+        temporaryDir = out
+        if (count) temporary.value = '输出目录中有 ' + count + ' 个上次中断遗留的未完成临时文件。'
+      }
+      if (kind === 'cache') {
+        let cursor = 0, completed = 0
+        async function worker() {
+          while (!cancel.value && cursor < indices.length) {
+            const e = queue[indices[cursor++]]
+            busy.value = '缓存 ' + (completed + 1) + ' / ' + indices.length + ' · ' + e.characterName
+            try {
+              const p = await prepare(e.id)
+              if (p.motionWarning) throw Error(p.motionWarning)
+              cached.value.add(e.id)
+              done++
+            } catch (err) {
+              cached.value.delete(e.id)
+              failures.value.push(e.id + ' · ' + e.characterName + ' · ' + err)
+            }
+            progress.value = ++completed / indices.length
+            detail.value = '完成 ' + done + ' · 跳过 ' + failures.value.length
+          }
+        }
+        await Promise.all(Array.from({ length: Math.min(3, indices.length) }, worker))
+        const status = cancel.value ? '已停止' : '缓存完成'
+        tell(status + ' · ' + done + '/' + queue.length + (failures.value.length ? ' · 跳过 ' + failures.value.length + ' 条' : ''), !!failures.value.length)
+        return done
       }
       if (batch && !start) await saveProgress({ ...batch, next: 0 })
       let pending: ReturnType<typeof prefetch> | undefined
       for (const [pos, i] of indices.entries()) {
         if (cancel.value) break
         const e = queue[i]
-        busy.value = `${video ? '导出' : '缓存'} ${i + 1} / ${queue.length} · ${e.characterName}`
+        busy.value = `导出 ${i + 1} / ${queue.length} · ${e.characterName}`
         try {
           let p: PreparedEntry
           if (kind === 'one') p = original!
@@ -136,7 +172,7 @@ export function useExportJob(ctx: Context) {
           done++
         } catch (err) {
           if (cancel.value) break
-          if (!batch && kind !== 'cache') throw err
+          if (!batch) throw err
           failed.add(i)
           failures.value.push(`${e.id} · ${e.characterName} · ${err}`)
         }
@@ -148,7 +184,7 @@ export function useExportJob(ctx: Context) {
         const seconds = Math.ceil((performance.now() - started) / 1000 * (indices.length - pos - 1) / (pos + 1))
         detail.value = `完成 ${done} · 跳过 ${failures.value.length} · 预计剩余 ${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`
       }
-      const status = cancel.value ? '已停止' : video ? '导出完成' : '缓存完成'
+      const status = cancel.value ? '已停止' : '导出完成'
       tell(`${status} · ${done}/${queue.length}` + (failures.value.length ? ` · 跳过 ${failures.value.length} 条` : ''), !!failures.value.length)
       return done
     } catch (err) {
@@ -169,5 +205,5 @@ export function useExportJob(ctx: Context) {
       busy.value = ''
     }
   }
-  return { job, cancelJob, progress, cancel, resumeAt, changes, needsImage, resumeLabel, detail, failures, temporary }
+  return { job, cancelJob, progress, cancel, resumeAt, changes, needsImage, resumeLabel, detail, failures, temporary, cleanTemporary }
 }
