@@ -488,22 +488,23 @@ onBeforeUnmount(() => {
       <strong class="brand">Allegro <b>Voice</b></strong
       ><small class="version">{{ info.shellVersion }}{{ info.softwareRendering ? ' · WARP' : '' }}</small>
       <span class="spacer" />
-      <button
-        class="source"
-        :class="{ active: data?.status.mode !== 'local' }"
-        :disabled="lock"
-        @click="refresh('public')"
-      >
-        日服公开数据
-      </button>
-      <button
-        class="source"
-        :class="{ active: data?.status.mode === 'local' }"
-        :disabled="lock"
-        @click="cfg.localServerDir ? refresh('local') : openSettings()"
-      >
-        本地快照
-      </button>
+      <div class="switch source-switch" role="group" aria-label="数据源">
+        <button
+          class="source"
+          :aria-pressed="data?.status.mode !== 'local'"
+          :disabled="lock"
+          @click="refresh('public')"
+        >
+          日服公开数据</button
+        ><button
+          class="source"
+          :aria-pressed="data?.status.mode === 'local'"
+          :disabled="lock"
+          @click="cfg.localServerDir ? refresh('local') : openSettings()"
+        >
+          本地快照
+        </button>
+      </div>
       <button class="border" :disabled="lock" @click="refresh(data?.status.mode || 'public')">
         <RefreshCw :class="{ spin: syncing }" />{{ syncing ? '同步中' : '同步数据' }}
       </button>
@@ -526,7 +527,7 @@ onBeforeUnmount(() => {
           ><Search /><input v-model.trim="q" placeholder="搜索角色、台词或编号" /><button
             v-if="q"
             @click="q = ''"
-            title="清空"
+            title="清除搜索"
           >
             <X /></button
         ></label>
@@ -577,10 +578,13 @@ onBeforeUnmount(() => {
           <button :class="{ on: left }" title="语音库" @click="left = !left"><PanelLeft /></button
           ><span class="rule" /><strong>{{ group?.title || '舞台预览' }}</strong
           ><ChevronRight v-if="entry" /><span class="truncate">{{ entry?.speakerLabel }}</span
-          ><span class="spacer" /> <button :disabled="lock" title="缩小" @click="scale(-0.05)"><Minus /></button
-          ><button class="percent" :disabled="lock" title="重置构图" @click="reset">
-            {{ Math.round(zoom * 100) }}%</button
-          ><button :disabled="lock" title="放大" @click="scale(0.05)"><Plus /></button>
+          ><span class="spacer" />
+          <div class="zoom-pill" role="group" aria-label="画面缩放">
+            <button :disabled="lock" title="缩小" @click="scale(-0.05)"><Minus /></button
+            ><button class="percent" :disabled="lock" title="重置构图" @click="reset">
+              {{ Math.round(zoom * 100) }}%</button
+            ><button :disabled="lock" title="放大" @click="scale(0.05)"><Plus /></button>
+          </div>
           <button :title="muted ? '恢复声音' : '静音'" @click="muted = !muted">
             <VolumeX v-if="muted" /><Volume2 v-else /></button
           ><span class="rule" /><button
