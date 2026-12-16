@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 mod mirror;
+mod probe;
 pub use mirror::BASE as MIRROR_URL;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -23,6 +24,13 @@ pub enum AssetSource {
 }
 
 impl AssetSource {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Official => "official",
+            Self::MoeSekai => "moesekai",
+            Self::Auto => "auto",
+        }
+    }
     fn fetch<T>(
         self,
         prefer_mirror: bool,
@@ -113,6 +121,9 @@ impl MasterSource {
         Ok(value)
     }
     fn version(self, client: &Client) -> Result<V> {
+        self.version_for(client, Duration::from_secs(18))
+    }
+    fn version_for(self, client: &Client, timeout: Duration) -> Result<V> {
         let file = if self == Self::Kotori {
             "versions.json"
         } else {
@@ -120,7 +131,7 @@ impl MasterSource {
         };
         let raw = client
             .get(format!("{}/{file}", self.url()))
-            .timeout(Duration::from_secs(18))
+            .timeout(timeout)
             .send()?
             .error_for_status()?
             .json::<V>()?;
@@ -193,12 +204,15 @@ fn index(data: &[u8]) -> Result<HashMap<String, String>> {
         .collect())
 }
 fn http() -> Result<Client> {
+    http_with_timeout(Duration::from_secs(55))
+}
+fn http_with_timeout(timeout: Duration) -> Result<Client> {
     Ok(Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .https_only(true)
         .user_agent("UnityPlayer/2022.3.62f2 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)")
-        .timeout(Duration::from_secs(55))
-        .connect_timeout(Duration::from_secs(8))
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(8).min(timeout))
         .build()?)
 }
 fn retry<T>(mut get: impl FnMut() -> reqwest::Result<T>) -> reqwest::Result<T> {
@@ -242,8 +256,11 @@ impl Remote {
         } else {
             v.clone()
         };
-        let app = segment(text(&current, "appVersion"))?;
-        let hash = segment(text(&current, "appHash"))?;
+        Self::connect(client, &current)
+    }
+    fn connect(client: Client, current: &V) -> Result<Self> {
+        let app = segment(text(current, "appVersion"))?;
+        let hash = segment(text(current, "appHash"))?;
         let headers = |req: reqwest::blocking::RequestBuilder| {
             req.header("X-App-Version", app)
                 .header("X-App-Hash", hash)
@@ -302,6 +319,17 @@ impl Remote {
             base: format!("https://{profile}-{host}-assetbundle"),
         })
     }
+    fn bundle_request(&self, v: &V, name: &str) -> Result<reqwest::blocking::RequestBuilder> {
+        let a = segment(text(v, "assetVersion"))?;
+        let h = segment(text(v, "assetHash"))?;
+        Ok(self
+            .client
+            .get(format!(
+                "{}.sekai.colorfulpalette.org/{a}/{h}/android/{name}",
+                self.base
+            ))
+            .header(reqwest::header::COOKIE, self.grant.clone()))
+    }
     fn manifest(&self, v: &V) -> Result<Vec<u8>> {
         let (a, h) = (
             segment(text(v, "assetVersion"))?,
@@ -331,7 +359,9 @@ pub struct Library {
     version_source: Option<MasterSource>,
     snapshot: Option<PathBuf>,
     hashes: HashMap<String, String>,
-    asset_source: AssetSource,
+    pub asset_source: Mutex<AssetSource>,
+    measurements: Mutex<probe::Report>,
+    activity: probe::Activity,
     mirror: Mutex<Option<mirror::Mirror>>,
     remote: Mutex<Option<Remote>>,
     pub work: Mutex<()>,
@@ -339,23 +369,20 @@ pub struct Library {
 }
 impl Library {
     pub fn load(dir: &Path, local: &str, mode: &str) -> Result<Self> {
-        Self::load_with_source(
-            dir,
-            local,
-            mode,
-            MasterSource::default(),
-            AssetSource::default(),
-        )
+        Self::load_with_source(dir, local, mode, None, AssetSource::default())
     }
 
     pub fn load_with_source(
         dir: &Path,
         local: &str,
         mode: &str,
-        preferred: MasterSource,
+        manual: Option<MasterSource>,
         asset_source: AssetSource,
     ) -> Result<Self> {
         let saved = read_json(&dir.join("library.json")).unwrap_or(V::Null);
+        let mut preferred = manual.unwrap_or_default();
+        let mut measurements = probe::Report::default();
+        let mut activity = probe::Activity::default();
         let mut version_source =
             serde_json::from_value::<MasterSource>(saved["versionSource"].clone()).ok();
         let mut master = json!({});
@@ -393,14 +420,32 @@ impl Library {
                 hashes = index(&fs::read(path.join("asset-index.bin"))?)?
             }
             snapshot = Some(path);
+            activity.tables.push("local".into());
+            if !hashes.is_empty() {
+                activity.index = Some("local");
+            }
         } else {
             let mut sync = None;
             if mode == "public" {
                 let client = http()?;
-                let (v, source) = version(&client, preferred)?;
+                let rows = if manual.is_none() {
+                    probe::masters(&saved["public"])
+                } else {
+                    Vec::new()
+                };
+                let (v, source) = if manual.is_some() {
+                    version(&client, preferred)?
+                } else {
+                    probe::winner(&rows)?
+                };
+                let order = probe::order(&rows, source);
+                if manual.is_none() {
+                    measurements.set_masters(rows);
+                }
+                preferred = source;
                 version_source = Some(source);
                 ver = v;
-                sync = Some((client, source))
+                sync = Some((client, order))
             } else if saved["public"].is_object() {
                 ver = saved["public"].clone()
             } else if let Ok(legacy) = read_json(&dir.join("session.json")) {
@@ -411,16 +456,16 @@ impl Library {
                 let root = dir.join("master").join(segment(text(&ver, "dataVersion"))?);
                 // All parallel downloads share one version check per fallback.
                 let compatible: [std::sync::OnceLock<bool>; 4] = Default::default();
-                let table = |t: &str| -> Result<V> {
+                let table = |t: &str| -> Result<(V, String)> {
                     let path = root.join(format!("{t}.json"));
                     let rows = read_json(&path).unwrap_or(V::Null);
-                    let Some((client, base)) = &sync else {
-                        return Ok(rows);
+                    let Some((client, order)) = &sync else {
+                        return Ok((rows, "cache".into()));
                     };
                     if rows.as_array().is_some_and(|rows| !rows.is_empty()) {
-                        return Ok(rows);
+                        return Ok((rows, "cache".into()));
                     }
-                    for (i, source) in base.order().into_iter().enumerate() {
+                    for (i, &source) in order.iter().enumerate() {
                         if i != 0
                             && !*compatible[i].get_or_init(|| {
                                 source.version(client).is_ok_and(|v| {
@@ -440,7 +485,10 @@ impl Library {
                         }) {
                             if rows.as_array().is_some_and(|rows| !rows.is_empty()) {
                                 atomic(&path, &serde_json::to_vec(&rows)?)?;
-                                return Ok(rows);
+                                return Ok((
+                                    rows,
+                                    json!(source).as_str().unwrap_or_default().to_owned(),
+                                ));
                             }
                         }
                     }
@@ -449,38 +497,50 @@ impl Library {
                 std::thread::scope(|scope| -> Result<()> {
                     let tasks = TABLES.map(|t| (t, scope.spawn(move || table(t))));
                     for (t, task) in tasks {
-                        master[t] = task
+                        let (rows, origin) = task
                             .join()
                             .map_err(|_| anyhow::anyhow!("读取数据表 {t} 失败"))??;
+                        master[t] = rows;
+                        if !activity.tables.contains(&origin) {
+                            activity.tables.push(origin);
+                        }
                     }
                     Ok(())
                 })?;
                 if let Ok(av) = segment(text(&ver, "assetVersion")) {
+                    if sync.is_some() && asset_source == AssetSource::Auto {
+                        measurements.test_assets(&ver);
+                    }
                     let path = dir.join("manifest").join(format!("{av}.bin"));
                     let cached = fs::read(&path).ok().and_then(|bytes| index(&bytes).ok());
                     if let Some(idx) = cached {
+                        activity.index = Some("cache");
                         hashes = idx;
                     } else if let Ok(m) = mirror::Mirror::load(dir, &ver, false) {
+                        activity.index = Some("cache");
                         hashes = m.hashes();
                         mirror = Some(m);
                     } else if sync.is_some() {
-                        hashes = asset_source.fetch(
-                            false,
+                        let (idx, origin) = asset_source.fetch(
+                            measurements.prefer_mirror(&ver, asset_source),
                             || {
                                 let r = Remote::open(&ver, preferred)?;
                                 let bytes = r.manifest(&ver)?;
                                 let idx = index(&bytes)?;
                                 atomic(&path, &bytes)?;
                                 remote = Some(r);
-                                Ok(idx)
+                                Ok((idx, AssetSource::Official))
                             },
                             || {
                                 let m = mirror::Mirror::load(dir, &ver, true)?;
                                 let idx = m.hashes();
                                 mirror = Some(m);
-                                Ok(idx)
+                                Ok((idx, AssetSource::MoeSekai))
                             },
                         )?;
+                        hashes = idx;
+                        activity.index = Some(origin.id());
+                        measurements.used(origin);
                     }
                 }
             }
@@ -509,12 +569,39 @@ impl Library {
             version_source,
             snapshot,
             hashes,
-            asset_source,
+            asset_source: Mutex::new(asset_source),
+            measurements: Mutex::new(measurements),
+            activity,
             mirror: Mutex::new(mirror),
             remote: Mutex::new(remote),
             work: Mutex::new(()),
             audio: Mutex::new(None),
         })
+    }
+    pub fn source_info(&self, test: bool) -> Result<V> {
+        let mut report = self.measurements.acquire();
+        if test {
+            let rows = probe::masters(&self.version);
+            let v = if text(&self.version, "assetVersion").is_empty() {
+                probe::winner(&rows).map(|(v, _)| v).unwrap_or_default()
+            } else {
+                self.version.clone()
+            };
+            report.set_masters(rows);
+            report.test_assets(&v);
+        }
+        Ok(json!({"measurements":*report,"actual":self.activity.info()}))
+    }
+    pub fn begin_entry(&self) {
+        self.activity.assets.acquire().clear();
+    }
+    pub fn entry_sources(&self) -> V {
+        let current = self.activity.assets.acquire();
+        if current.is_empty() {
+            json!(["cache"])
+        } else {
+            json!(*current)
+        }
     }
     pub fn groups(&self) -> impl Iterator<Item = &V> {
         ["birthdayGroups", "otherGroups"]
@@ -541,7 +628,9 @@ impl Library {
         if let Some(s) = &self.snapshot {
             let p = s.join("assets").join(format!("{:x}", Sha256::digest(name)));
             if p.is_file() {
-                return Ok(fs::read(p)?);
+                let bytes = fs::read(p)?;
+                self.activity.record("local");
+                return Ok(bytes);
             }
         }
         let hash = self
@@ -554,43 +643,55 @@ impl Library {
             .join("bundles")
             .join(format!("{:x}", Sha256::digest(format!("{name}|{hash}"))));
         if path.is_file() {
-            return Ok(fs::read(path)?);
+            let bytes = fs::read(path)?;
+            self.activity.record("cache");
+            return Ok(bytes);
         }
         ensure!(
             self.hashes.contains_key(name),
             "资源尚未同步或不存在 {name}"
         );
-        let prefer_mirror = self.mirror.acquire().is_some();
-        let raw = self.asset_source.fetch(
+        let policy = *self.asset_source.acquire();
+        let prefer_mirror = self
+            .measurements
+            .acquire()
+            .prefer_mirror(&self.version, policy);
+        let (raw, origin) = policy.fetch(
             prefer_mirror,
-            || self.official_bundle(name),
+            || Ok((self.official_bundle(name)?, AssetSource::Official)),
             || {
                 let mut mirror = self.mirror.acquire();
                 if mirror.is_none() {
                     *mirror = Some(mirror::Mirror::load(&self.dir, &self.version, true)?);
                 }
-                mirror.as_ref().context("缺少镜像索引")?.bundle(name, hash)
+                Ok((
+                    mirror
+                        .as_ref()
+                        .context("缺少镜像索引")?
+                        .bundle(name, hash)?,
+                    AssetSource::MoeSekai,
+                ))
             },
         )?;
         atomic(&path, &raw)?;
+        self.activity.record(origin.id());
+        *self.activity.last_download.acquire() = Some(origin);
+        if policy == AssetSource::Auto {
+            self.measurements.acquire().used(origin);
+        }
         Ok(raw)
     }
     fn official_bundle(&self, name: &str) -> Result<Vec<u8>> {
-        let a = segment(text(&self.version, "assetVersion"))?;
-        let h = segment(text(&self.version, "assetHash"))?;
         let mut guard = self.remote.acquire();
         for attempt in 0..2 {
             if guard.is_none() {
                 *guard = Some(Remote::open(&self.version, self.preferred)?)
             }
             let r = guard.as_ref().unwrap();
+            let req = r.bundle_request(&self.version, name)?;
             let response = retry(|| {
-                r.client
-                    .get(format!(
-                        "{}.sekai.colorfulpalette.org/{a}/{h}/android/{name}",
-                        r.base
-                    ))
-                    .header(reqwest::header::COOKIE, r.grant.clone())
+                req.try_clone()
+                    .expect("GET has no body")
                     .send()?
                     .error_for_status()?
                     .bytes()

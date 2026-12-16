@@ -47,6 +47,7 @@ use tauri::{Manager, State};
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Config {
+    manual_master: bool,
     master_source: library::MasterSource,
     asset_source: library::AssetSource,
     local_server_dir: String,

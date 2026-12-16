@@ -217,6 +217,8 @@ fn load_targets(folder: &Path) -> Result<Targets> {
     }
     targets(&fs::read(folder.join("model.moc3"))?)
 }
+const LIPSYNC_VERSION: u64 = 5;
+
 fn lipsync(data: &[u8]) -> Result<V> {
     let mut wav = hound::WavReader::new(Cursor::new(data))?;
     let spec = wav.spec();
@@ -230,22 +232,41 @@ fn lipsync(data: &[u8]) -> Result<V> {
         .map(|s| s.iter().map(|v| *v as f64).sum::<f64>() / scale)
         .collect::<Vec<_>>();
     let mut smoothed = 0.;
+    let mut output = 0.;
     let mut levels = vec![];
+    let half_win = (rate / 30).max(1);
     for i in 0..(mono.len() * 60).div_ceil(rate) {
-        let part = &mono[i * rate / 60..mono.len().min((i + 1) * rate / 60)];
+        let center = ((i + 2) * rate / 60).min(mono.len().saturating_sub(1));
+        let start = center.saturating_sub(half_win);
+        let end = (center + half_win).min(mono.len());
+        let part = &mono[start..end];
         let rms = (part.iter().map(|x| x * x).sum::<f64>() / part.len().max(1) as f64).sqrt();
-        let goal = ((rms - 0.012) * 4.2).clamp(0., 1.);
-        smoothed += (goal - smoothed) * if goal > smoothed { 0.58 } else { 0.34 };
-        levels.push((smoothed * 10000.).round() / 10000.)
+        let goal = ((rms - 0.015) * 1.8).clamp(0., 0.66);
+        smoothed += (goal - smoothed) * if goal > smoothed { 0.22 } else { 0.10 };
+        output += (smoothed - output) * 0.30;
+        levels.push((output * 10000.).round() / 10000.)
     }
-    Ok(json!({"fps":60,"durationSec":mono.len() as f64/rate as f64,"rms":levels}))
+    Ok(json!({"v":LIPSYNC_VERSION,"fps":60,"durationSec":mono.len() as f64/rate as f64,"rms":levels}))
+}
+fn cached_lipsync(path: &Path, lip: &Path) -> Option<V> {
+    if !path.is_file() {
+        return None;
+    }
+    if let Ok(data) = read_json(lip) {
+        if data["v"].as_u64() == Some(LIPSYNC_VERSION) {
+            return Some(data);
+        }
+    }
+    let wav = fs::read(path).ok()?;
+    let data = lipsync(&wav).ok()?;
+    let bytes = serde_json::to_vec(&data).ok()?;
+    let _ = atomic(lip, &bytes);
+    Some(data)
 }
 fn audio(lib: &Library, key: &str, cue: &str, path: &Path) -> Result<V> {
     let lip = path.with_extension("lipsync.json");
-    if path.is_file() {
-        if let Ok(data) = read_json(&lip) {
-            return Ok(data);
-        }
+    if let Some(data) = cached_lipsync(path, &lip) {
+        return Ok(data);
     }
     let mut slot = lib.audio.acquire();
     if slot.as_ref().is_none_or(|v| v.0 != key) {
@@ -485,6 +506,7 @@ fn background(lib: &Library, root: &Path) -> Option<String> {
 }
 pub fn prepare(lib: &Library, e: &V, costume: &str) -> Result<V> {
     let _guard = lib.work.acquire();
+    lib.begin_entry();
     let root = lib.dir.join("unpacked");
     let f = files(&root, e, costume);
     let folder = root.join(&f.folder);
@@ -584,7 +606,7 @@ pub fn prepare(lib: &Library, e: &V, costume: &str) -> Result<V> {
         }
     }
     Ok(json!({
-        "entry":e, "modelBundle":f.model, "modelUrl":url(&format!("{}/model.model3.json",f.folder)),
+        "assetOrigins":lib.entry_sources(), "entry":e, "modelBundle":f.model, "modelUrl":url(&format!("{}/model.model3.json",f.folder)),
         "motionUrl":url(&body), "expressionUrl":face.as_deref().map(url), "motionWarning":warning,
         "voiceUrl":url(&f.wav), "voicePath":wav, "lipSync":lip, "bgUrl":bg.as_deref().map(url)
     }))
@@ -657,8 +679,92 @@ mod motion_tests {
         wav.write_sample(16384i16)?;
         wav.finalize()?;
         let lip = lipsync(data.get_ref())?;
-        assert_eq!(lip["rms"], json!([0.58, 0.3828]));
+        assert_eq!(lip["v"], LIPSYNC_VERSION);
+        assert_eq!(lip["rms"], json!([0.0436, 0.108]));
         assert_eq!(lip["durationSec"], 736.0 / 44100.0);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_lipsync_recomputes_stale_cache_from_wav() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wav = dir.path().join("voice.wav");
+        let lip = wav.with_extension("lipsync.json");
+        let mut data = Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(
+            &mut data,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 44100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )?;
+        for _ in 0..735 {
+            writer.write_sample(8192i16)?;
+        }
+        writer.finalize()?;
+        atomic(&wav, data.get_ref())?;
+        atomic(&lip, br#"{"v":4,"fps":60,"durationSec":0.01,"rms":[1.0]}"#)?;
+
+        let upgraded = cached_lipsync(&wav, &lip).context("recomputed lipsync")?;
+        assert_eq!(upgraded["v"], LIPSYNC_VERSION);
+        assert_eq!(upgraded["rms"], json!([0.0279]));
+        assert_eq!(read_json(&lip)?["v"], LIPSYNC_VERSION);
+
+        atomic(&wav, b"not a wav")?;
+        let fast = cached_lipsync(&wav, &lip).context("v5 cache hit")?;
+        assert_eq!(fast["rms"], json!([0.0279]));
+
+        fs::remove_file(&lip)?;
+        assert!(cached_lipsync(&wav, &lip).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn lip_envelope_bridges_short_gaps_and_releases_gradually() -> Result<()> {
+        let mut data = Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(
+            &mut data,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 44100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )?;
+        for _ in 0..10 * 735 {
+            writer.write_sample(8192i16)?;
+        }
+        for _ in 0..3 * 735 {
+            writer.write_sample(0i16)?;
+        }
+        for _ in 0..10 * 735 {
+            writer.write_sample(8192i16)?;
+        }
+        for _ in 0..30 * 735 {
+            writer.write_sample(0i16)?;
+        }
+        writer.finalize()?;
+
+        let lip = lipsync(data.get_ref())?;
+        let rms: Vec<f64> = lip["rms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        let peak = rms[..23].iter().copied().fold(0.0, f64::max);
+        assert!(peak > 0.25 && peak < 0.50, "unexpected speech peak: {peak}");
+        assert!(
+            rms[10..13].iter().all(|&v| v > 0.20),
+            "short gap closed prematurely: {:?}",
+            &rms[10..13]
+        );
+        for pair in rms[25..].windows(2) {
+            assert!(pair[1] <= pair[0], "release did not decay monotonically: {:?}", &rms[25..]);
+        }
+        assert!(*rms.last().unwrap() < 0.05, "pause did not settle: {:?}", rms.last());
         Ok(())
     }
 

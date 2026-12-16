@@ -259,7 +259,7 @@ header {
   flex: none;
   border-bottom: 1px solid var(--line);
   padding: 0 19px;
-  gap: 6px;
+  gap: 8px;
   background: linear-gradient(110deg, var(--soft), transparent 32%);
 }
 .primary,
@@ -325,10 +325,17 @@ header {
   border-radius: 999px;
 }
 header .border {
-  margin-left: 6px;
+  height: 36px;
+  padding: 0 13px;
+  font-size: 12.5px;
+  border-radius: 10px;
+}
+header .border svg {
+  width: 15px;
+  height: 15px;
 }
 header .rule {
-  margin: 0 9px;
+  margin: 0 6px;
 }
 .workspace {
   min-height: 0;
@@ -1194,6 +1201,9 @@ time {
   .source-switch .source {
     padding-inline: 9px;
   }
+  header .border {
+    padding-inline: 10px;
+  }
 }
 @media (max-height: 790px) {
   .dialog {
@@ -1222,6 +1232,205 @@ time {
     inset 0 1px 1px rgba(255, 255, 255, 0.8),
     0 2px 10px color-mix(in srgb, var(--character) 32%, transparent);
 }
+dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(12, 18, 30, 0.44);
+  backdrop-filter: blur(10px) saturate(135%);
+  transition: opacity 200ms var(--ease-out);
+}
+dialog.onboarding-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: min(580px, 94vw);
+  max-height: min(620px, 90vh);
+  margin: auto;
+  padding: 24px;
+  border-radius: 16px;
+  color: var(--ink);
+  background: var(--glass-bg-strong);
+  backdrop-filter: blur(16px) saturate(140%);
+  border: 1px solid var(--glass-border);
+  box-shadow:
+    var(--glass-rim),
+    0 24px 64px -16px rgba(9, 25, 46, 0.34);
+  overflow: hidden;
+  transition:
+    opacity 220ms var(--ease-out),
+    transform 240ms var(--ease-out);
+}
+.onboarding-head h1 {
+  font-size: 17px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.guide-progress {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--soft);
+  color: var(--a);
+  font-weight: 600;
+}
+.onboarding-steps {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  padding: 4px;
+  background: var(--field);
+  border-radius: 12px;
+  border: 1px solid var(--line);
+}
+.onboarding-steps button {
+  font-size: 12px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  color: var(--muted);
+}
+.onboarding-steps button.active {
+  background: var(--paper);
+  color: var(--a);
+  font-weight: 600;
+  box-shadow: var(--glass-shadow);
+}
+.onboarding-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow: auto;
+  min-height: 0;
+  padding: 2px 4px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--edge) transparent;
+}
+.guide-heading {
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.guide-lead {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.65;
+}
+.guide-compare,
+.guide-list {
+  display: grid;
+  gap: 10px;
+}
+.guide-option,
+.guide-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 13px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--field);
+}
+.guide-option.recommended {
+  background: var(--soft);
+  border-color: color-mix(in srgb, var(--character) 32%, var(--line));
+}
+.guide-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  background: var(--paper);
+  color: var(--a);
+  border: 1px solid var(--line);
+}
+.guide-option.recommended .guide-icon {
+  background: var(--character);
+  color: var(--button-ink);
+  border-color: transparent;
+}
+.guide-copy {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.guide-copy strong {
+  color: var(--ink);
+  font-size: 13.5px;
+}
+.guide-copy p {
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.guide-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.guide-tag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--character) 18%, var(--paper));
+  color: var(--a);
+}
+.guide-tag.muted {
+  background: var(--hover);
+  color: var(--muted);
+}
+.guide-state {
+  font-size: 11px;
+  color: var(--a);
+  font-weight: 600;
+}
+.guide-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--field);
+  color: var(--muted);
+  font-size: 12px;
+}
+.guide-inline-link {
+  padding: 4px 10px;
+  font-size: 12px;
+  color: var(--a);
+  font-weight: 600;
+  border-radius: 8px;
+  background: var(--soft);
+}
+.guide-inline-link:not(:disabled):hover {
+  background: color-mix(in srgb, var(--character) 22%, var(--paper));
+  color: var(--a);
+}
+.guide-footer {
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  gap: 8px;
+}
+.guide-skip {
+  font-size: 12.5px;
+  padding: 6px 10px;
+}
+@starting-style {
+  dialog.onboarding-dialog[open] {
+    opacity: 0;
+    transform: translateY(8px) scale(0.96);
+  }
+  dialog.onboarding-dialog[open]::backdrop {
+    opacity: 0;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   button,
   input,
@@ -1234,7 +1443,9 @@ time {
   }
   .overlay,
   .dialog,
-  .toast {
+  .toast,
+  dialog.onboarding-dialog,
+  dialog::backdrop {
     transition-duration: 120ms;
   }
   button:not(:disabled):active,
@@ -1242,7 +1453,8 @@ time {
     transform: none;
   }
   @starting-style {
-    .dialog {
+    .dialog,
+    dialog.onboarding-dialog[open] {
       transform: none;
     }
     .toast {

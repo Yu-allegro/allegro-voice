@@ -6,6 +6,7 @@ import '@pixi/unsafe-eval';
 import { type Cubism4InternalModel, Live2DFactory, Live2DModel, MotionPriority } from '@sekai-world/pixi-live2d-display-mulmotion/cubism4';
 import type { BackgroundPreset, LipSyncData, PreparedEntry } from '../lib/types';
 import { BUBBLE_BOTTOM, BUBBLE_WIDTH, type BubbleSprites, TAIL_HEIGHT, loadBubbleSprites, renderBubbleCanvas } from './bubbleRenderer';
+import { buildEyeBlinkProfile, sampleEyeBlinkMultiplier, type EyeBlinkProfile, type Motion3JsonLike } from './eyeBlink';
 
 export const STAGE_LOGICAL_WIDTH = 1920;
 export const STAGE_LOGICAL_HEIGHT = 1080;
@@ -118,6 +119,8 @@ export class VoiceStageEngine {
   private renderedBubbleText: string | null = null;
   private renderedWithSprites = false;
   private currentMouthOpen = 0;
+  private currentTimeSec = 0;
+  private eyeBlinkProfile: EyeBlinkProfile | null = null;
   private loadSeq = 0;
   private motionSeq = 0;
   private visualState: StageVisualState = {
@@ -226,9 +229,13 @@ export class VoiceStageEngine {
   private async loadModel(prepared: PreparedEntry, seq: number): Promise<void> {
     await this.initPromise;
     if (seq !== this.loadSeq || this.destroyed) return;
-    const [res, background] = await Promise.all([
+    const fetchJson = (url: string | null | undefined): Promise<Motion3JsonLike | null> =>
+      url ? fetch(url).then(r => (r.ok ? r.json() : null)).catch(() => null) : Promise.resolve(null);
+    const [res, background, bodyJson, faceJson] = await Promise.all([
       fetch(prepared.modelUrl),
       prepared.bgUrl ? PIXI.Assets.load<PIXI.Texture>(prepared.bgUrl).catch(() => null) : null,
+      fetchJson(prepared.motionUrl),
+      fetchJson(prepared.expressionUrl),
     ]);
     if (seq !== this.loadSeq || this.destroyed) return;
 
@@ -237,6 +244,7 @@ export class VoiceStageEngine {
       this.model.destroy({ texture: true, baseTexture: true });
       this.model = null;
       this.resetSimulation = undefined;
+      this.eyeBlinkProfile = null;
     }
 
     if (!res.ok) throw new Error(`无法读取模型配置（状态码 ${res.status}）`);
@@ -266,6 +274,7 @@ export class VoiceStageEngine {
     this.currentPrepared = prepared;
     this.hdBgTex = background;
     this.model = model;
+    this.eyeBlinkProfile = buildEyeBlinkProfile(prepared.entry.id, bodyJson, faceJson);
     model.anchor.set(0.5);
     this.modelBaseScale = (STAGE_LOGICAL_HEIGHT * 1.95) / Math.max(1, model.internalModel.height || 1000);
     const internal = model.internalModel;
@@ -292,7 +301,16 @@ export class VoiceStageEngine {
     };
     // The Cubism declaration omits Pixi's inherited EventEmitter methods.
     (internal as unknown as PIXI.utils.EventEmitter).on('beforeModelUpdate', () => {
-      core.setParameterValueById('ParamMouthOpenY', this.currentMouthOpen, 1);
+      core.setParameterValueById('ParamMouthOpenY', Math.min(1, Math.max(0, this.currentMouthOpen)), 1);
+      if (this.eyeBlinkProfile) {
+        const [mulL, mulR] = sampleEyeBlinkMultiplier(this.eyeBlinkProfile, this.currentTimeSec);
+        if (mulL < 1) {
+          core.setParameterValueById('ParamEyeLOpen', Math.min(1, Math.max(0, core.getParameterValueById('ParamEyeLOpen') * mulL)), 1);
+        }
+        if (mulR < 1) {
+          core.setParameterValueById('ParamEyeROpen', Math.min(1, Math.max(0, core.getParameterValueById('ParamEyeROpen') * mulR)), 1);
+        }
+      }
     });
 
     this.modelLayer.addChild(model);
@@ -334,6 +352,7 @@ export class VoiceStageEngine {
       }
     }
     this.resetSimulation?.();
+    this.currentTimeSec = 0;
     this.model.elapsedTime = 0;
     this.model.deltaTime = 0;
   }
@@ -348,6 +367,7 @@ export class VoiceStageEngine {
     const dt = timeSec > 0 ? Math.min(timeSec, 1 / 60) : 1 / 60;
     if (timeSec > 0) {
       this.currentMouthOpen = 0;
+      this.currentTimeSec = 0;
       model.internalModel.update(0, model.elapsedTime);
       model.elapsedTime += Math.max(0, timeSec - dt) * 1000;
     }
@@ -455,6 +475,7 @@ export class VoiceStageEngine {
 
   stepAt(timeSec: number, dtSec: number, lipSync?: LipSyncData | null, sample?: number): void {
     const t = Math.max(0, timeSec);
+    this.currentTimeSec = t;
     if (lipSync && lipSync.rms.length > 0 && timeSec <= lipSync.durationSec) {
       this.currentMouthOpen = lipSync.rms[Math.min(lipSync.rms.length - 1, sample ?? Math.floor(t * lipSync.fps))] || 0;
     } else {
@@ -543,6 +564,7 @@ export class VoiceStageEngine {
     this.customBgTex?.destroy(true);
     for (const p of this.particles) p.sprite.texture.destroy(true);
     this.model = null;
+    this.eyeBlinkProfile = null;
     this.bubbleTexture.destroy(true);
     this.app.destroy(true, { children: true });
   }

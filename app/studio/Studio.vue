@@ -24,6 +24,7 @@ import {
   Square,
   MessageSquareText,
   ChevronRight,
+  CircleHelp,
 } from 'lucide-vue-next'
 import type { CatalogData, VoiceEntry, VoiceGroup, BackgroundPreset, ExportFormat } from './lib/types'
 import { call, invoke, pick, catalog, ext, frames, type Info, type Config } from './native'
@@ -31,11 +32,13 @@ import { usePlayer } from './player'
 import { normalizeTail } from './lib/inputs'
 import { useExportJob } from './useExportJob'
 import SettingsDialog from './SettingsDialog.vue'
+import OnboardingDialog from './OnboardingDialog.vue'
 import StageControls from './StageControls.vue'
 import LibrarySidebar from './LibrarySidebar.vue'
 import Transport from './Transport.vue'
 import { useUpdates } from './updates'
 import { themeFor } from './theme'
+import { markOnboardingSeen, shouldShowOnboarding } from './onboarding'
 const { info } = defineProps<{ info: Info }>()
 const notice = ref(''),
   error = ref(false)
@@ -77,7 +80,8 @@ const data = shallowRef<CatalogData>(),
   picking = ref(false),
   volume = ref(1),
   showSources = ref(false),
-  settings = ref(false)
+  settings = ref(false),
+  onboarding = ref(false)
 const dark = ref(localStorage.theme === 'dark'),
   left = ref(true),
   right = ref(true),
@@ -93,7 +97,7 @@ const group = shallowRef<VoiceGroup>(),
   syncing = ref(true)
 const theme = computed(() => themeFor(group.value, entry.value, dark.value))
 const costumes = computed(() => data.value?.costumesByChar[entry.value?.characterId || 0] || [])
-const lock = computed(() => !!busy.value || syncing.value || installing.value || picking.value || settings.value)
+const lock = computed(() => !!busy.value || syncing.value || installing.value || picking.value || settings.value || onboarding.value)
 const preset = ref(info.smoke ? 0 : Number(localStorage.voiceFrame) || 0),
   viewport = computed(() => frames[preset.value] || frames[0]),
   bubble = ref(''),
@@ -267,6 +271,14 @@ function openSources() {
   showSources.value = true
   settings.value = true
 }
+function closeOnboarding() {
+  markOnboardingSeen()
+  onboarding.value = false
+}
+function openSourcesFromGuide() {
+  closeOnboarding()
+  openSources()
+}
 async function saved(c: Config) {
   cfg.value = c
   tell('设置已保存')
@@ -326,7 +338,7 @@ async function copyFailures() {
   } catch { fail('请选中失败清单，按 Ctrl+C 复制') }
 }
 function key(e: KeyboardEvent) {
-  if (installing.value || working.value || e.ctrlKey || e.altKey || e.metaKey) return
+  if (installing.value || working.value || onboarding.value || e.ctrlKey || e.altKey || e.metaKey) return
   if (e.key === 'Escape') {
     settings.value = false
     return
@@ -360,6 +372,7 @@ function key(e: KeyboardEvent) {
 onMounted(async () => {
   window.addEventListener('keydown', key)
   if (!info.smoke && automatic.value) void checkUpdate()
+  if (shouldShowOnboarding(info.smoke)) onboarding.value = true
   try {
     cfg.value = await invoke<Config>('load_config')
     if (!cfg.value.outputDir) cfg.value.outputDir = info.defaultOutputDir
@@ -406,10 +419,13 @@ onBeforeUnmount(() => {
       <strong class="brand">Allegro <b>Voice</b></strong
       ><small class="version" :title="info.softwareRendering ? 'WARP 通过 CPU 渲染舞台' : ''">{{ info.shellVersion }}{{ info.softwareRendering ? ' · 软件渲染' : '' }}</small>
       <span class="spacer" />
-      <button title="数据来源" :disabled="lock" @click="openSources"><Database />数据来源</button>
+      <button class="border" title="配置公开数据源与本地快照" :disabled="lock" @click="openSources">
+        <Database />数据来源
+      </button>
       <div class="switch source-switch" role="group" aria-label="数据源">
         <button
           class="source"
+          title="默认推荐：直接同步在线日服公开数据"
           :aria-pressed="data?.status.mode !== 'local'"
           :disabled="lock"
           @click="refresh('public')"
@@ -417,6 +433,7 @@ onBeforeUnmount(() => {
           日服公开数据</button
         ><button
           class="source"
+          :title="cfg.localServerDir ? '切换到已配置的本地快照' : '进阶选项：需先在数据来源中配置本地快照目录，正常使用请选择日服公开数据'"
           :aria-pressed="data?.status.mode === 'local'"
           :disabled="lock"
           @click="cfg.localServerDir ? refresh('local') : openSources()"
@@ -427,7 +444,9 @@ onBeforeUnmount(() => {
       <button class="border" :disabled="lock" @click="refresh(data?.status.mode || 'public')">
         <RefreshCw :class="{ spin: syncing }" />{{ syncing ? '同步中' : '同步数据' }}
       </button>
-      <span class="rule" /><button title="切换外观" @click="dark = !dark">
+      <span class="rule" /><button title="新手引导" aria-label="新手引导" :class="{ on: onboarding }" @click="onboarding = true">
+        <CircleHelp /></button
+      ><button title="切换外观" @click="dark = !dark">
         <Sun v-if="dark" /><Moon v-else /></button
       ><button title="设置与更新" :class="{ on: release }" :disabled="lock" @click="openSettings">
         <Settings2 /><span v-if="release">有新版本</span>
@@ -671,6 +690,8 @@ onBeforeUnmount(() => {
     </div>
     <SettingsDialog v-if="settings" :sources-first="showSources" :status="data?.status" v-model:working="working" :cfg="cfg" :info="info" :updates="updates" :loading="loading"
       @close="settings = false" @saved="saved" @fail="fail" @stop="stop" @cleared="cleared" />
+    <OnboardingDialog v-if="onboarding" :has-local-snapshot="Boolean(cfg.localServerDir)" :source-mode="data?.status.mode"
+      @close="closeOnboarding" @open-sources="openSourcesFromGuide" />
     <div v-if="notice" :class="['toast', { error }]" role="status">
       {{ notice }}<button title="关闭提示" @click="notice = ''"><X /></button>
     </div>

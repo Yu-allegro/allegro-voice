@@ -163,7 +163,7 @@ fn dispatch(app: &tauri::AppHandle, op: &str, args: Value) -> Result<Value> {
                     &dir,
                     &cfg.local_server_dir,
                     mode,
-                    cfg.master_source,
+                    cfg.manual_master.then_some(cfg.master_source),
                     cfg.asset_source,
                 )?)
             };
@@ -186,7 +186,10 @@ fn dispatch(app: &tauri::AppHandle, op: &str, args: Value) -> Result<Value> {
             }
             Ok(cat)
         }
+        "source_info" => lib.source_info(false),
+        "test_sources" => lib.source_info(true),
         "prepare" => {
+            *lib.asset_source.acquire() = cfg.asset_source;
             let e = lib.entry(num(&args, "entryId"))?;
             let costume = text(&args, "costumeBundle");
             if !costume.is_empty() && costume != text(e, "modelBundleName") {

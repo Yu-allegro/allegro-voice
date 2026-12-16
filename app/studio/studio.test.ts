@@ -2,6 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { themeFor } from './theme'
 import { useUpdates } from './updates'
+import {
+  ONBOARDING_STEP_COUNT,
+  ONBOARDING_STORAGE_KEY,
+  clampOnboardingStep,
+  markOnboardingSeen,
+  shouldShowOnboarding,
+} from './onboarding'
 
 const invoke = vi.hoisted(() => vi.fn())
 vi.mock('./native', () => ({ invoke, downloadChannel: (receive: (bytes: number) => void) => { receive(5); return 1 } }))
@@ -66,5 +73,31 @@ describe('Studio updates', () => {
     expect(updates.downloaded.value).toBe(5)
     expect(updates.installing.value).toBe(false)
     expect(updates.message.value).toBe('verification failed')
+  })
+})
+
+describe('Studio onboarding state', () => {
+  function memoryStorage(initial: Record<string, string> = {}) {
+    const map = new Map(Object.entries(initial))
+    return {
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, value: string) => void map.set(key, value),
+    }
+  }
+
+  it('shows once on first normal launch, never in smoke mode, and stays hidden after dismissal', () => {
+    const storage = memoryStorage()
+    expect(shouldShowOnboarding(false, storage)).toBe(true)
+    expect(shouldShowOnboarding(true, storage)).toBe(false)
+    markOnboardingSeen(storage)
+    expect(storage.getItem(ONBOARDING_STORAGE_KEY)).toBe('1')
+    expect(shouldShowOnboarding(false, storage)).toBe(false)
+  })
+
+  it('clamps step indices within valid onboarding bounds', () => {
+    expect(clampOnboardingStep(-1)).toBe(0)
+    expect(clampOnboardingStep(1.8)).toBe(1)
+    expect(clampOnboardingStep(99)).toBe(ONBOARDING_STEP_COUNT - 1)
+    expect(clampOnboardingStep(Number.NaN)).toBe(0)
   })
 })

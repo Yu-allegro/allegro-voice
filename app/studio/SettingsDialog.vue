@@ -194,11 +194,11 @@ async function clean() {
             <h3>本地快照</h3>
             <label>快照目录
               <span class="line">
-                <input :disabled="lock" v-model.trim="draft.localServerDir" placeholder="选择包含 active-snapshot.json 的文件夹" />
+                <input :disabled="lock" v-model.trim="draft.localServerDir" placeholder="进阶可选：选择已准备好的本地快照目录" />
                 <button :disabled="lock" title="选择快照目录" @click="choosePath('localServerDir')"><FolderOpen /></button>
               </span>
             </label>
-            <p>保存后点顶栏「本地快照」载入。快照缺少的资源会尝试从缓存或所选游戏资源服务补齐。</p>
+            <p>进阶选项：本地快照需要自行准备并在此选择目录；正常使用无需配置，保持顶栏「日服公开数据」即可。保存后点顶栏「本地快照」载入，缺少的资源会自动从缓存或所选游戏资源服务补齐。</p>
           </section>
         </template>
         <AboutStudio v-else :version="info.shellVersion" @fail="emit('fail', $event)" />
