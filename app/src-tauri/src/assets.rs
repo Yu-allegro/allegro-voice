@@ -1,4 +1,4 @@
-use crate::{atomic, library::Library, num, read_json, text};
+use crate::{atomic, library::Library, num, read_json, text, LockExt};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value as V};
 use sha1::{Digest, Sha1};
@@ -46,11 +46,7 @@ fn bundle(lib: &Library, name: &str) -> Result<Studio> {
     let mut bytes = lib.bundle(name)?;
     if bytes.starts_with(&[16, 0, 0, 0]) {
         bytes.drain(..4);
-        for (i, b) in bytes.iter_mut().take(128).enumerate() {
-            if i % 8 < 5 {
-                *b ^= 255
-            }
-        }
+        crate::library::unmask_header(&mut bytes);
     }
     Ok(Studio::open_region_with_options(
         name,
@@ -85,17 +81,17 @@ fn targets(bytes: &[u8]) -> Result<Targets> {
             let Some(buf) = bytes.get(off..off + count * 64) else {
                 continue;
             };
-            let name = |line: &[u8]| {
+            let name = |line: &[u8; 64]| {
                 String::from_utf8_lossy(line.split(|b| *b == 0).next().unwrap_or_default())
                     .into_owned()
             };
-            if !buf.chunks_exact(64).take(8).all(|s| {
+            if !buf.as_chunks::<64>().0.iter().take(8).all(|s| {
                 let n = name(s);
                 !n.is_empty() && n.bytes().all(|c| (32..127).contains(&c))
             }) {
                 continue;
             }
-            let names = buf.chunks_exact(64).map(name).collect::<Vec<_>>();
+            let names = buf.as_chunks::<64>().0.iter().map(name).collect::<Vec<_>>();
             if off == table[slot] || names.iter().any(|n| n.starts_with(prefix)) {
                 return names;
             }
@@ -116,11 +112,11 @@ fn motion(o: &StudioObject, t: &Targets, out: &Path) -> Result<()> {
     clip.write_motion3_json(false, &mut data, 32 << 20)?;
     atomic(out, &data)
 }
-fn model(lib: &Library, name: &str, dir: &Path) -> Result<Targets> {
+fn model(lib: &Library, name: &str, dir: &Path) -> Result<Option<Targets>> {
     let moc = dir.join("model.moc3");
     let config = dir.join("model.model3.json");
     if moc.is_file() && config.is_file() {
-        return targets(&fs::read(moc)?);
+        return Ok(None);
     }
     let studio = bundle(lib, name)?;
     let mut refs = json!({"Moc":"model.moc3"});
@@ -195,7 +191,31 @@ fn model(lib: &Library, name: &str, dir: &Path) -> Result<Targets> {
         &config,
         &serde_json::to_vec(&json!({"Version":3,"FileReferences":refs,"Groups":groups}))?,
     )?;
-    Ok(t)
+    Ok(Some(t))
+}
+
+fn load_targets(folder: &Path) -> Result<Targets> {
+    #[derive(serde::Deserialize)]
+    struct Cached {
+        parameters: Vec<String>,
+        parts: Vec<String>,
+    }
+    if let Ok(Some(t)) =
+        fs::read(folder.join("targets.json")).map(|b| serde_json::from_slice::<Cached>(&b).ok())
+    {
+        if !t.parameters.is_empty()
+            && t.parameters
+                .iter()
+                .chain(&t.parts)
+                .all(|s| !s.is_empty() && s.len() <= 64)
+        {
+            return Ok(Targets {
+                parameters: t.parameters,
+                parts: t.parts,
+            });
+        }
+    }
+    targets(&fs::read(folder.join("model.moc3"))?)
 }
 fn lipsync(data: &[u8]) -> Result<V> {
     let mut wav = hound::WavReader::new(Cursor::new(data))?;
@@ -227,7 +247,7 @@ fn audio(lib: &Library, key: &str, cue: &str, path: &Path) -> Result<V> {
             return Ok(data);
         }
     }
-    let mut slot = lib.audio.lock().unwrap();
+    let mut slot = lib.audio.acquire();
     if slot.as_ref().is_none_or(|v| v.0 != key) {
         let studio = bundle(lib, key)?;
         let obj = studio
@@ -334,26 +354,57 @@ fn valid_clip(path: &Path) -> bool {
 
 // Reconstruct paths from the current catalog. A legacy .ready file can be just
 // "1", and early Studio builds also wrote it when both clips were missing.
+fn clip_paths(f: &Files, keys: &[&str], kind: &str, name: &str) -> Vec<String> {
+    let name = filename(&name.to_lowercase());
+    std::iter::once(format!("{}/clips/{name}.motion3.json", f.folder))
+        .chain(keys.iter().map(|key| clip_path(f, key, kind, &name)))
+        .collect()
+}
+
 fn cached_clip(root: &Path, f: &Files, keys: &[&str], kind: &str, name: &str) -> Option<String> {
     if name.is_empty() {
         return None;
     }
-    let name = filename(&name.to_lowercase());
-    std::iter::once(format!("{}/clips/{name}.motion3.json", f.folder))
-        .chain(keys.iter().map(|key| clip_path(f, key, kind, &name)))
+    clip_paths(f, keys, kind, name)
+        .into_iter()
         .find(|rel| valid_clip(&root.join(rel)))
 }
 
 fn complete(root: &Path, e: &V, f: &Files) -> bool {
     let keys = candidates(e, f);
-    f.ready.is_file()
-        && root.join(&f.wav).is_file()
-        && root.join(&f.wav).with_extension("lipsync.json").is_file()
-        && root.join(&f.folder).join("model.model3.json").is_file()
-        && root.join(&f.folder).join("model.moc3").is_file()
-        && cached_clip(root, f, &keys, "body", text(e, "motion")).is_some()
-        && (text(e, "expression").is_empty()
-            || cached_clip(root, f, &keys, "face", text(e, "expression")).is_some())
+    if !root.join(&f.wav).is_file()
+        || !root.join(&f.wav).with_extension("lipsync.json").is_file()
+        || !root.join(&f.folder).join("model.model3.json").is_file()
+        || !root.join(&f.folder).join("model.moc3").is_file()
+    {
+        return false;
+    }
+    let Ok(marker) = read_json(&f.ready) else {
+        return false;
+    };
+    let motion = text(e, "motion");
+    let expression = text(e, "expression");
+    if marker["v"] == 2 {
+        // Only stat paths reconstructed from the catalog, never arbitrary marker paths.
+        let present = |field: &str, kind: &str, name: &str| {
+            !name.is_empty()
+                && clip_paths(f, &keys, kind, name).iter().any(|rel| {
+                    text(&marker, field) == rel
+                        && root
+                            .join(rel)
+                            .metadata()
+                            .is_ok_and(|m| m.is_file() && m.len() > 0)
+                })
+        };
+        return marker["motion"] == motion
+            && marker["expression"] == expression
+            && marker["voiceBundle"] == e["voiceBundleName"]
+            && marker["cue"] == f.cue
+            && present("motionRel", "body", motion)
+            && (expression.is_empty() || present("exprRel", "face", expression));
+    }
+    cached_clip(root, f, &keys, "body", motion).is_some()
+        && (expression.is_empty() || cached_clip(root, f, &keys, "face", expression).is_some())
 }
 
 pub fn cached(lib: &Library, e: &V) -> bool {
@@ -433,11 +484,11 @@ fn background(lib: &Library, root: &Path) -> Option<String> {
     None
 }
 pub fn prepare(lib: &Library, e: &V, costume: &str) -> Result<V> {
-    let _guard = lib.work.lock().unwrap();
+    let _guard = lib.work.acquire();
     let root = lib.dir.join("unpacked");
     let f = files(&root, e, costume);
     let folder = root.join(&f.folder);
-    let t = model(lib, &f.model, &folder)?;
+    let mut t = model(lib, &f.model, &folder)?;
     let keys = candidates(e, &f);
     let mut loaded = std::collections::HashMap::new();
     let mut errors = vec![];
@@ -475,7 +526,16 @@ pub fn prepare(lib: &Library, e: &V, costume: &str) -> Result<V> {
             if let Some((_, o)) = obj {
                 let rel = clip_path(&f, key, kind, &name);
                 let path = root.join(&rel);
-                match motion(&o, &t, &path) {
+                if t.is_none() {
+                    match load_targets(&folder) {
+                        Ok(names) => t = Some(names),
+                        Err(err) => {
+                            errors.push(err.to_string());
+                            return None;
+                        }
+                    }
+                }
+                match motion(&o, t.as_ref()?, &path) {
                     Ok(()) if valid_clip(&path) => return Some(rel),
                     Ok(()) => errors.push(format!("{name} 的动作曲线无效")),
                     Err(err) => errors.push(format!("{name}：{err}")),
@@ -558,6 +618,51 @@ mod motion_tests {
     }
 
     #[test]
+    fn model_offsets_and_target_cache() -> Result<()> {
+        let mut bytes = vec![0; 896];
+        bytes[..4].copy_from_slice(b"MOC3");
+        for (offset, value) in [(64, 704u32), (264, 768), (724, 1), (76, 832), (704, 1)] {
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[768..774].copy_from_slice(b"ParamX");
+        bytes[832..837].copy_from_slice(b"PartY");
+        assert!(targets(&bytes[..703]).is_err());
+        let dir = tempfile::tempdir()?;
+        atomic(&dir.path().join("model.moc3"), &bytes)?;
+        atomic(&dir.path().join("targets.json"), b"broken")?;
+        let parsed = load_targets(dir.path())?;
+        assert_eq!(parsed.parameters, ["ParamX"]);
+        assert_eq!(parsed.parts, ["PartY"]);
+        bytes[64..68].fill(255);
+        assert!(targets(&bytes).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn lip_envelope_uses_stereo_average_and_partial_frame() -> Result<()> {
+        let mut data = Cursor::new(Vec::new());
+        let mut wav = hound::WavWriter::new(
+            &mut data,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 44100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )?;
+        for _ in 0..1470 {
+            wav.write_sample(16384i16)?;
+        }
+        wav.write_sample(-16384i16)?;
+        wav.write_sample(16384i16)?;
+        wav.finalize()?;
+        let lip = lipsync(data.get_ref())?;
+        assert_eq!(lip["rms"], json!([0.58, 0.3828]));
+        assert_eq!(lip["durationSec"], 736.0 / 44100.0);
+        Ok(())
+    }
+
+    #[test]
     fn legacy_marker_or_idle_is_not_proof_of_complete_motion() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -585,6 +690,15 @@ mod motion_tests {
         assert!(!complete(root, &e, &f));
         atomic(&body, data)?;
         assert!(complete(root, &e, &f));
+        let mut marker = json!({"v":2,"cue":f.cue,"motion":e["motion"],"expression":e["expression"],
+            "motionRel":clip_path(&f,"primary","body",text(&e,"motion")),
+            "exprRel":clip_path(&f,"older","face",text(&e,"expression"))});
+        atomic(&f.ready, &serde_json::to_vec(&marker)?)?;
+        assert!(complete(root, &e, &f));
+        marker["motionRel"] = json!("../elsewhere");
+        atomic(&f.ready, &serde_json::to_vec(&marker)?)?;
+        assert!(!complete(root, &e, &f));
+        atomic(&f.ready, b"1")?;
         atomic(&face, b"broken")?;
         assert!(!complete(root, &e, &f));
         Ok(())

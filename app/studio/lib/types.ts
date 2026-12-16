@@ -1,24 +1,29 @@
+export type AssetSource = 'auto' | 'official' | 'moesekai';
+export type MasterSource = 'moesekai' | 'github' | 'haruki' | 'kotori';
 export type DataSourceMode = 'public' | 'local';
 export type BackgroundPreset = 'archive' | 'home' | 'transparent' | 'green' | 'blue' | 'custom';
 export type ExportFormat = 'mp4' | 'webm_alpha' | 'mov_alpha';
 
 export interface AppInfo {
+  mirrorUrl: string;
+  masterSources: { id: MasterSource; url: string }[];
   platform: 'tauri';
   softwareRendering: boolean;
   shellVersion: string;
-  webVersion: string;
-  otaActive: boolean;
   defaultOutputDir: string;
   cacheDir: string;
 }
 
 export interface AppConfig {
+  masterSource: MasterSource;
+  assetSource: AssetSource;
   localServerDir: string;
   ffmpegPath: string;
   outputDir: string;
 }
 
 export interface SourceStatus {
+  versionSource?: MasterSource | null;
   mode: DataSourceMode;
   ready: boolean;
   dataVersion: string;

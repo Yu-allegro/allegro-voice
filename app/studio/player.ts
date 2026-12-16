@@ -123,20 +123,24 @@ export function usePlayer(error: (message: unknown) => void) {
     resume = false
     if (restart) await toggle()
   }
+  async function ensureStage() {
+    const { VoiceStageEngine } = await import('./stage/VoiceStageEngine')
+    if (!host.value) throw Error('舞台已关闭')
+    return engine.value ??= new VoiceStageEngine(host.value)
+  }
   async function load(entry: VoiceEntry, costume = '', play = true) {
     clear()
     const mine = seq
     loading.value = true
     try {
-      const [p, { VoiceStageEngine }] = await Promise.all([prepare(entry.id, costume), import('./stage/VoiceStageEngine')])
+      const [p, stage] = await Promise.all([prepare(entry.id, costume), ensureStage()])
       if (mine !== seq) return
-      if (!engine.value) engine.value = new VoiceStageEngine(host.value!)
       const [wave] = await Promise.all([
         fetch(p.voiceUrl).then((response) => {
           if (!response.ok) throw Error(`读取语音 ${entry.id} 失败，请重新缓存该语音`)
           return response.blob()
         }),
-        engine.value.loadEntry(p),
+        stage.loadEntry(p),
       ])
       if (mine !== seq) return
       url = URL.createObjectURL(wave)
@@ -155,6 +159,7 @@ export function usePlayer(error: (message: unknown) => void) {
   })
   return {
     host,
+    ensureStage,
     engine,
     item,
     audio,

@@ -1,3 +1,4 @@
+import { nextTick } from 'vue'
 import type { CatalogData, VoiceGroup } from './lib/types'
 import type { StageVisualState } from './stage/VoiceStageEngine'
 import type { usePlayer } from './player'
@@ -20,6 +21,62 @@ function reference(canvas: HTMLCanvasElement) {
   }
   return rgb.map(Math.round)
 }
+async function checkControls(id: number) {
+  const tail = document.querySelector<HTMLInputElement>('.controls input[type=number]')!
+  const saved = tail.value
+  const change = (value: string) => {
+    tail.value = value
+    tail.dispatchEvent(new Event('change'))
+    return tail.value
+  }
+  if (change('60') !== '60' || change('99') !== '60' || change('') !== '60' ||
+      change('0') !== '0' || change('-1') !== '0') throw Error('Tail input out of sync')
+  change(saved)
+  const search = document.querySelector<HTMLInputElement>('.library .search input')!
+  search.value = String(id)
+  search.dispatchEvent(new Event('input'))
+  await nextTick()
+  if (!document.querySelector('.take.selected.match')) throw Error('Search match not highlighted')
+  search.value = ''
+  search.dispatchEvent(new Event('input'))
+}
+
+async function checkSettings() {
+  const button = (selector: string) => document.querySelector<HTMLButtonElement>(selector)!
+  button('button[title="数据来源"]').click()
+  await nextTick()
+  const sources = document.querySelectorAll<HTMLInputElement>('.source-option input')
+  if (sources.length !== 4 || !document.querySelector('.source-option input:checked'))
+    throw Error('Master sources missing')
+  const mirror = document.querySelector<HTMLInputElement>('.asset-options input[value="moesekai"]')!
+  mirror.click()
+  await nextTick()
+  if (!mirror.checked || !document.querySelector('.source-option input:checked')) throw Error('Source settings are not independent')
+  const other = sources[0].checked ? sources[1] : sources[0]
+  other.click()
+  await nextTick()
+  if (!other.checked || !document.querySelector('.source-list code')?.textContent?.startsWith('https://'))
+    throw Error('Cannot select master source')
+  button('.settings-nav button:last-child').click()
+  await nextTick()
+  button('.identity button:last-child').click()
+  await nextTick()
+  if (!document.querySelector('.licenses pre')?.textContent?.includes('MIT License'))
+    throw Error('Missing application license')
+  button('.settings-nav button:nth-child(2)').click()
+  await nextTick()
+  if (document.querySelector<HTMLInputElement>('.source-option input:checked')?.value !== other.value)
+    throw Error('Switching tabs discarded source preference')
+  button('.dialog button[title="关闭"]').click()
+  await nextTick()
+  button('button[title="设置与更新"]').click()
+  await nextTick()
+  if (!document.querySelector('.dialog .updates')) throw Error('Settings did not open')
+  document.querySelector<HTMLButtonElement>('.dialog button[title="关闭"]')!.click()
+  await nextTick()
+  if (document.querySelector('.dialog')) throw Error('Settings did not close')
+}
+
 export async function test(
   info: Info,
   cat: CatalogData,
@@ -38,6 +95,7 @@ export async function test(
   if (!document.querySelector('.studio .stage')) throw Error('Vue did not mount')
   if ((info.smokeImport || info.smokeGroup || info.smokeColor || info.smokeBench || info.smokeStress) && !cat.status.ready)
     throw Error('No test library available')
+  if (!info.smokeBench) await checkSettings()
   if (!cat.status.ready) return invoke('smoke_result', { report })
   const all = [...cat.birthdayGroups, ...cat.otherGroups]
   let id = info.smokeColor ? 7450 : 7441
@@ -55,6 +113,7 @@ export async function test(
     engine = player.engine.value
   if (!p || !engine || !p.motionUrl || !p.expressionUrl)
     throw Error(document.querySelector('.toast')?.textContent || 'Missing stage assets')
+  if (!info.smokeBench) await checkControls(id)
   await player.toggle()
   const playbackDeadline = performance.now() + 5000
   while (player.audio.currentTime < 0.35 && !player.audio.ended && performance.now() < playbackDeadline)
@@ -62,6 +121,7 @@ export async function test(
   player.stop()
   const played = player.audio.currentTime
   if (!played) throw Error(`Audio stalled (state ${player.audio.readyState}, paused ${player.audio.paused})`)
+  await engine.seekTo(0.01)
   await engine.seekTo(0.75)
   await engine.seekTo(0.1)
   const results = []
@@ -121,7 +181,18 @@ export async function test(
       results.push({ name, ms: performance.now() - t, sendMs, bytes, frames: result.frames, shared: result.shared, differences, maxDelta })
       if (info.softwareRendering && differences) throw Error(`${name}: ${differences} RGBA bytes changed`)
     }
-    return invoke('smoke_result', { report: { ...report, id, seekMs, results } })
+    engine.exportFrames = original
+    const mp4 = []
+    for (const width of [1920, 3840]) {
+      const start = performance.now()
+      const result = await render(
+        engine, p, { ...visual(), viewport: { width, height: width * 9 / 16 }, showBubble: false },
+        { format: 'mp4', fps: 60, tail: 1 - p.lipSync.durationSec, hardware: true },
+        join(info.defaultOutputDir, width + '.mp4'), () => false, () => {},
+      )
+      mp4.push({ width, ms: performance.now() - start, ...result })
+    }
+    return invoke('smoke_result', { report: { ...report, id, seekMs, results, mp4 } })
   }
   if (info.smokeColor) {
     const state = {

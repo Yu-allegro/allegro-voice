@@ -27,47 +27,78 @@ export async function encodeCanvas(
   transform?: (source: HTMLCanvasElement) => HTMLCanvasElement,
 ) {
   const chunks: EncodedVideoChunk[] = [];
-  let failure: DOMException | undefined;
-  const encoder = new VideoEncoder({ output: (chunk) => chunks.push(chunk), error: (e) => { failure = e; } });
-  const fps = config.framerate!;
-  const time = (frame: number) => Math.round((frame * 1e6) / fps);
+  let failure: unknown, bytes = 0, sent = 0
+  let pending: Promise<void> | undefined
+  const fps = config.framerate!
+  const time = (frame: number) => Math.round((frame * 1e6) / fps)
+  const encoder = new VideoEncoder({
+    output(chunk) {
+      chunks.push(chunk)
+      bytes += chunk.byteLength
+    },
+    error(e) { failure = e },
+  })
+
+  // Keep one IPC write in flight. A slow pipe must backpressure the producer,
+  // and the native frame counter must advance strictly in submission order.
+  async function submit() {
+    if (pending) await pending
+    if (failure) throw failure
+    if (cancelled() || !chunks.length) return
+    const count = chunks.length
+    const data = new Uint8Array(bytes)
+    let offset = 0
+    for (let i = 0; i < count; i++) {
+      if (chunks[i].timestamp !== time(sent + i)) throw Error('显卡未返回全部画面')
+      chunks[i].copyTo(data.subarray(offset))
+      offset += chunks[i].byteLength
+    }
+    chunks.length = bytes = 0
+    sent += count
+    const end = sent
+    pending = send(data, count).then(() => progress(end, totalFrames)).catch(e => { failure = e })
+  }
 
   try {
-    encoder.configure(config);
-    let sent = 0;
+    encoder.configure(config)
     for (let f = 0; f < totalFrames; f++) {
-      if (cancelled()) return;
-      render(f);
-      const frame = new VideoFrame(transform ? transform(canvas) : canvas, { timestamp: time(f), duration: time(f + 1) - time(f), alpha: 'discard' });
+      const deadline = performance.now() + 10000
+      while (!failure && encoder.encodeQueueSize >= 8) {
+        if (cancelled()) return
+        if (performance.now() >= deadline) throw Error('显卡未返回全部画面')
+        // Also wake on cancellation or a driver error without a dequeue event.
+        await new Promise<void>(resolve => {
+          const wake = () => {
+            clearTimeout(timer)
+            encoder.removeEventListener('dequeue', wake)
+            resolve()
+          }
+          const timer = setTimeout(wake, 100)
+          encoder.addEventListener('dequeue', wake)
+        })
+      }
+      if (failure) throw failure
+      if (cancelled()) return
+      render(f)
+      const frame = new VideoFrame(transform ? transform(canvas) : canvas, {
+        timestamp: time(f), duration: time(f + 1) - time(f), alpha: 'discard',
+      })
       try {
-        encoder.encode(frame, { keyFrame: f % (2 * fps) === 0 });
+        encoder.encode(frame, { keyFrame: f % (2 * fps) === 0 })
       } finally {
-        frame.close();
+        frame.close()
       }
-      if ((f + 1) % 12 !== 0 && f + 1 !== totalFrames) continue;
-      await encoder.flush();
-      if (failure) throw failure;
-      // Realtime drivers may drop frames under load. Never mux a shortened clip.
-      let totalBytes = 0;
-      const expected = f + 1 - sent;
-      if (chunks.length !== expected) throw new Error('显卡未返回全部画面');
-      for (let i = 0; i < chunks.length; i++) {
-        if (chunks[i].timestamp !== time(sent + i)) throw new Error('显卡未返回全部画面');
-        totalBytes += chunks[i].byteLength;
-      }
-      const bytes = new Uint8Array(totalBytes);
-      let offset = 0;
-      for (let i = 0; i < chunks.length; i++) {
-        chunks[i].copyTo(bytes.subarray(offset));
-        offset += chunks[i].byteLength;
-      }
-      if (cancelled()) return;
-      await send(bytes, chunks.length);
-      chunks.length = 0;
-      sent = f + 1;
-      progress(sent, totalFrames);
+      if (chunks.length >= 12 || bytes >= 1024 * 1024 || (f + 1) % 12 === 0) await submit()
     }
+    await encoder.flush()
+    if (failure) throw failure
+    if (cancelled()) return
+    if (sent + chunks.length !== totalFrames) throw Error('显卡未返回全部画面')
+    await submit()
+    await pending
+    if (failure) throw failure
   } finally {
-    if (encoder.state !== 'closed') encoder.close();
+    if (encoder.state !== 'closed') encoder.close()
+    await pending
   }
 }

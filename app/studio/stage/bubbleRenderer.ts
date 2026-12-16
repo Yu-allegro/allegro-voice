@@ -83,15 +83,23 @@ export function fitBubbleText(
   boxHeight: number,
   measureWithFont: (fontSize: number, str: string) => number,
 ): WrappedTextResult {
-  for (let size = FONT_MAX_PX; size > FONT_MIN_PX; size -= 1) {
+  // Most dialogue fits at full size. Keep the one-pass path for short lines.
+  const full = wrapTextLines(text, boxWidth, s => measureWithFont(FONT_MAX_PX, s));
+  const fullHeight = Math.round(FONT_MAX_PX * LINE_HEIGHT_RATIO);
+  if (full.length * fullHeight <= boxHeight)
+    return { fontSize: FONT_MAX_PX, lineHeight: fullHeight, lines: full };
+  let low = FONT_MIN_PX, high = FONT_MAX_PX - 1;
+  let best: WrappedTextResult | undefined;
+  while (low <= high) {
+    const size = Math.floor((low + high) / 2);
     const lines = wrapTextLines(text, boxWidth, (s) => measureWithFont(size, s));
-    const lh = Math.round(size * LINE_HEIGHT_RATIO);
-    if (lines.length * lh <= boxHeight) {
-      return { fontSize: size, lineHeight: lh, lines };
-    }
+    const lineHeight = Math.round(size * LINE_HEIGHT_RATIO);
+    if (lines.length * lineHeight <= boxHeight || size === FONT_MIN_PX) {
+      best = { fontSize: size, lineHeight, lines };
+      low = size + 1;
+    } else high = size - 1;
   }
-  const lines = wrapTextLines(text, boxWidth, (s) => measureWithFont(FONT_MIN_PX, s));
-  return { fontSize: FONT_MIN_PX, lineHeight: Math.round(FONT_MIN_PX * LINE_HEIGHT_RATIO), lines };
+  return best!;
 }
 
 function drawNineSlice(

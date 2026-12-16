@@ -1,4 +1,4 @@
-use crate::{atomic, catalog, num, read_json, text};
+use crate::{atomic, catalog, num, read_json, text, LockExt};
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::blocking::Client;
 use serde_json::{json, Value as V};
@@ -10,16 +10,123 @@ use std::{
     sync::Mutex,
     time::Duration,
 };
+mod mirror;
+pub use mirror::BASE as MIRROR_URL;
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AssetSource {
+    #[default]
+    Auto,
+    Official,
+    MoeSekai,
+}
+
+impl AssetSource {
+    fn fetch<T>(
+        self,
+        prefer_mirror: bool,
+        official: impl FnOnce() -> Result<T>,
+        mirror: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        match self {
+            Self::Official => {
+                official().context("日服官方资源不可用，可在「数据来源」改用自动或 MoeSekai 镜像")
+            }
+            Self::MoeSekai => mirror().context("MoeSekai 镜像不可用"),
+            Self::Auto if prefer_mirror => mirror().or_else(|e| {
+                official().with_context(|| format!("MoeSekai 镜像失败（{e}），官方资源也不可用"))
+            }),
+            Self::Auto => official().or_else(|e| {
+                mirror().with_context(|| format!("官方资源失败（{e}），MoeSekai 镜像也不可用"))
+            }),
+        }
+    }
+}
+
 const TABLES: [&str; 4] = [
     "systemLive2ds",
     "gameCharacters",
     "character2ds",
     "costume2ds",
 ];
-const MIRRORS: [&str; 2] = [
-    "https://metadata.pjsk.moe/jp",
-    "https://raw.githubusercontent.com/StarMoe-org/moesekai-masterdata-jp/main",
-];
+#[derive(Default, Copy, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MasterSource {
+    #[default]
+    MoeSekai,
+    GitHub,
+    Haruki,
+    Kotori,
+}
+
+impl MasterSource {
+    fn order(self) -> [Self; 4] {
+        let mut sources = [Self::MoeSekai, Self::GitHub, Self::Haruki, Self::Kotori];
+        sources.sort_by_key(|source| *source != self);
+        sources
+    }
+
+    fn url(self) -> &'static str {
+        match self {
+            Self::MoeSekai => "https://metadata.pjsk.moe/jp",
+            Self::GitHub => {
+                "https://raw.githubusercontent.com/StarMoe-org/moesekai-masterdata-jp/main"
+            }
+            Self::Haruki => {
+                "https://raw.githubusercontent.com/Team-Haruki/haruki-sekai-master/main"
+            }
+            Self::Kotori => "https://raw.githubusercontent.com/kotori8823/sekai-master-db/master",
+        }
+    }
+
+    pub fn list() -> V {
+        json!(Self::default()
+            .order()
+            .map(|id| json!({"id":id,"url":id.url()})))
+    }
+
+    fn table_url(self, table: &str) -> String {
+        let base = self.url();
+        if self == Self::Kotori {
+            format!("{base}/{table}.json")
+        } else {
+            format!("{base}/master/{table}.json")
+        }
+    }
+    fn normalize(self, raw: V) -> Result<V> {
+        let value = if self == Self::Kotori {
+            json!({"dataVersion":raw["data_version"], "assetVersion":raw["asset_version"],
+                "appVersion":raw["app_version"],"appHash":raw["app_hash"],"assetHash":raw["asset_hash"]})
+        } else {
+            raw
+        };
+        for field in [
+            "dataVersion",
+            "assetVersion",
+            "appVersion",
+            "appHash",
+            "assetHash",
+        ] {
+            segment(text(&value, field)).context("版本信息不完整")?;
+        }
+        Ok(value)
+    }
+    fn version(self, client: &Client) -> Result<V> {
+        let file = if self == Self::Kotori {
+            "versions.json"
+        } else {
+            "versions/current_version.json"
+        };
+        let raw = client
+            .get(format!("{}/{file}", self.url()))
+            .timeout(Duration::from_secs(18))
+            .send()?
+            .error_for_status()?
+            .json::<V>()?;
+        self.normalize(raw)
+    }
+}
 fn segment(value: &str) -> Result<&str> {
     ensure!(
         value
@@ -33,6 +140,14 @@ fn segment(value: &str) -> Result<&str> {
     );
     Ok(value)
 }
+pub fn unmask_header(bytes: &mut [u8]) {
+    for (i, b) in bytes.iter_mut().take(128).enumerate() {
+        if i % 8 < 5 {
+            *b ^= 255;
+        }
+    }
+}
+
 fn unpack(data: &[u8]) -> Result<Vec<u8>> {
     use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
     // The same on-disk format as the original backend's pjsk_crypto module.
@@ -43,6 +158,17 @@ fn unpack(data: &[u8]) -> Result<Vec<u8>> {
 }
 fn packed(data: &[u8]) -> Result<V> {
     Ok(rmp_serde::from_slice(&unpack(data)?)?)
+}
+fn relevant(name: &str) -> bool {
+    [
+        "live2d/",
+        "sound/system_live2d/voice/",
+        "area/",
+        "worldmap/",
+        "character_archive/",
+    ]
+    .iter()
+    .any(|p| name.starts_with(p))
 }
 fn index(data: &[u8]) -> Result<HashMap<String, String>> {
     // Borrow names and hashes directly from the decrypted MessagePack.
@@ -62,17 +188,7 @@ fn index(data: &[u8]) -> Result<HashMap<String, String>> {
     Ok(manifest
         .bundles
         .into_iter()
-        .filter(|(name, _)| {
-            [
-                "live2d/",
-                "sound/system_live2d/voice/",
-                "area/",
-                "worldmap/",
-                "character_archive/",
-            ]
-            .iter()
-            .any(|p| name.starts_with(p))
-        })
+        .filter(|(name, _)| relevant(name))
         .map(|(k, v)| (k.to_owned(), v.hash.unwrap_or_default().to_owned()))
         .collect())
 }
@@ -85,31 +201,27 @@ fn http() -> Result<Client> {
         .connect_timeout(Duration::from_secs(8))
         .build()?)
 }
-fn version(client: &Client) -> Result<(V, &'static str)> {
-    let mut failures = Vec::new();
-    for base in MIRRORS {
-        let response = client
-            .get(format!("{base}/versions/current_version.json"))
-            .timeout(Duration::from_secs(18))
-            .send()
-            .and_then(|r| r.error_for_status()?.json::<V>());
-        match response {
-            Err(err) => failures.push(format!("{base}：{}", err.without_url())),
-            Ok(v) => {
-                if [
-                    "dataVersion",
-                    "assetVersion",
-                    "appVersion",
-                    "appHash",
-                    "assetHash",
-                ]
-                .iter()
-                .all(|k| segment(text(&v, k)).is_ok())
-                {
-                    return Ok((v, base));
-                }
-                failures.push(format!("{base}：版本信息不完整"));
+fn retry<T>(mut get: impl FnMut() -> reqwest::Result<T>) -> reqwest::Result<T> {
+    for delay in [300, 900] {
+        match get() {
+            Err(e)
+                if e.is_timeout()
+                    || e.is_connect()
+                    || e.status().is_some_and(|s| s.is_server_error()) =>
+            {
+                std::thread::sleep(Duration::from_millis(delay))
             }
+            result => return result,
+        }
+    }
+    get()
+}
+fn version(client: &Client, preferred: MasterSource) -> Result<(V, MasterSource)> {
+    let mut failures = Vec::new();
+    for source in preferred.order() {
+        match source.version(client) {
+            Ok(v) => return Ok((v, source)),
+            Err(err) => failures.push(format!("{source:?}：{err}")),
         }
     }
     bail!(
@@ -123,14 +235,13 @@ struct Remote {
     base: String,
 }
 impl Remote {
-    fn open(v: &V) -> Result<Self> {
+    fn open(v: &V, preferred: MasterSource) -> Result<Self> {
         let client = http()?;
-        let current;
-        if text(v, "appHash").is_empty() {
-            current = version(&client)?.0
+        let current = if text(v, "appHash").is_empty() {
+            version(&client, preferred)?.0
         } else {
-            current = v.clone()
-        }
+            v.clone()
+        };
         let app = segment(text(&current, "appVersion"))?;
         let hash = segment(text(&current, "appHash"))?;
         let headers = |req: reqwest::blocking::RequestBuilder| {
@@ -216,19 +327,42 @@ pub struct Library {
     pub dir: PathBuf,
     pub catalog: V,
     version: V,
+    preferred: MasterSource,
+    version_source: Option<MasterSource>,
     snapshot: Option<PathBuf>,
     hashes: HashMap<String, String>,
+    asset_source: AssetSource,
+    mirror: Mutex<Option<mirror::Mirror>>,
     remote: Mutex<Option<Remote>>,
     pub work: Mutex<()>,
     pub audio: Mutex<Option<(String, Vec<cridecoder::acb::DecodedAcbTrack>)>>,
 }
 impl Library {
     pub fn load(dir: &Path, local: &str, mode: &str) -> Result<Self> {
+        Self::load_with_source(
+            dir,
+            local,
+            mode,
+            MasterSource::default(),
+            AssetSource::default(),
+        )
+    }
+
+    pub fn load_with_source(
+        dir: &Path,
+        local: &str,
+        mode: &str,
+        preferred: MasterSource,
+        asset_source: AssetSource,
+    ) -> Result<Self> {
         let saved = read_json(&dir.join("library.json")).unwrap_or(V::Null);
+        let mut version_source =
+            serde_json::from_value::<MasterSource>(saved["versionSource"].clone()).ok();
         let mut master = json!({});
         let mut snapshot = None;
         let mut hashes = HashMap::new();
         let mut remote = None;
+        let mut mirror = None;
         let mut ver = V::Null;
         let pinned = mode == "resume" && saved["mode"] == "local" && saved["root"] == local;
         if mode == "local" || pinned {
@@ -263,9 +397,10 @@ impl Library {
             let mut sync = None;
             if mode == "public" {
                 let client = http()?;
-                let (v, base) = version(&client)?;
+                let (v, source) = version(&client, preferred)?;
+                version_source = Some(source);
                 ver = v;
-                sync = Some((client, base))
+                sync = Some((client, source))
             } else if saved["public"].is_object() {
                 ver = saved["public"].clone()
             } else if let Ok(legacy) = read_json(&dir.join("session.json")) {
@@ -274,45 +409,78 @@ impl Library {
             }
             if !text(&ver, "dataVersion").is_empty() {
                 let root = dir.join("master").join(segment(text(&ver, "dataVersion"))?);
-                for t in TABLES {
+                // All parallel downloads share one version check per fallback.
+                let compatible: [std::sync::OnceLock<bool>; 4] = Default::default();
+                let table = |t: &str| -> Result<V> {
                     let path = root.join(format!("{t}.json"));
-                    let mut rows = read_json(&path).unwrap_or(V::Null);
-                    if !rows.is_array() {
-                        if let Some((client, base)) = &sync {
-                            for url in std::iter::once(*base)
-                                .chain(MIRRORS.into_iter().filter(|u| u != base))
-                            {
-                                if let Ok(r) = client
-                                    .get(format!("{url}/master/{t}.json"))
-                                    .send()
-                                    .and_then(|r| r.error_for_status()?.json::<V>())
-                                {
-                                    if r.is_array() {
-                                        rows = r;
-                                        break;
-                                    }
-                                }
+                    let rows = read_json(&path).unwrap_or(V::Null);
+                    let Some((client, base)) = &sync else {
+                        return Ok(rows);
+                    };
+                    if rows.as_array().is_some_and(|rows| !rows.is_empty()) {
+                        return Ok(rows);
+                    }
+                    for (i, source) in base.order().into_iter().enumerate() {
+                        if i != 0
+                            && !*compatible[i].get_or_init(|| {
+                                source.version(client).is_ok_and(|v| {
+                                    v["dataVersion"] == ver["dataVersion"]
+                                        && v["assetVersion"] == ver["assetVersion"]
+                                })
+                            })
+                        {
+                            continue;
+                        }
+                        if let Ok(rows) = retry(|| {
+                            client
+                                .get(source.table_url(t))
+                                .send()?
+                                .error_for_status()?
+                                .json::<V>()
+                        }) {
+                            if rows.as_array().is_some_and(|rows| !rows.is_empty()) {
+                                atomic(&path, &serde_json::to_vec(&rows)?)?;
+                                return Ok(rows);
                             }
-                            ensure!(rows.is_array(), "下载数据表 {t} 失败");
-                            atomic(&path, &serde_json::to_vec(&rows)?)?
                         }
                     }
-                    master[t] = rows;
-                }
+                    bail!("下载数据表 {t} 失败")
+                };
+                std::thread::scope(|scope| -> Result<()> {
+                    let tasks = TABLES.map(|t| (t, scope.spawn(move || table(t))));
+                    for (t, task) in tasks {
+                        master[t] = task
+                            .join()
+                            .map_err(|_| anyhow::anyhow!("读取数据表 {t} 失败"))??;
+                    }
+                    Ok(())
+                })?;
                 if let Ok(av) = segment(text(&ver, "assetVersion")) {
                     let path = dir.join("manifest").join(format!("{av}.bin"));
-                    if let Ok(idx) = fs::read(&path)
-                        .ok()
-                        .and_then(|b| index(&b).ok())
-                        .context("无索引")
-                    {
-                        hashes = idx
+                    let cached = fs::read(&path).ok().and_then(|bytes| index(&bytes).ok());
+                    if let Some(idx) = cached {
+                        hashes = idx;
+                    } else if let Ok(m) = mirror::Mirror::load(dir, &ver, false) {
+                        hashes = m.hashes();
+                        mirror = Some(m);
                     } else if sync.is_some() {
-                        let r = Remote::open(&ver)?;
-                        let bytes = r.manifest(&ver)?;
-                        hashes = index(&bytes)?;
-                        atomic(&path, &bytes)?;
-                        remote = Some(r)
+                        hashes = asset_source.fetch(
+                            false,
+                            || {
+                                let r = Remote::open(&ver, preferred)?;
+                                let bytes = r.manifest(&ver)?;
+                                let idx = index(&bytes)?;
+                                atomic(&path, &bytes)?;
+                                remote = Some(r);
+                                Ok(idx)
+                            },
+                            || {
+                                let m = mirror::Mirror::load(dir, &ver, true)?;
+                                let idx = m.hashes();
+                                mirror = Some(m);
+                                Ok(idx)
+                            },
+                        )?;
                     }
                 }
             }
@@ -325,19 +493,24 @@ impl Library {
             hashes.is_empty() || hashes.contains_key(name)
         });
         if mode != "resume" {
-            let pref = if let Some(p) = &snapshot {
+            let mut pref = if let Some(p) = &snapshot {
                 json!({"mode":"local","root":local,"id":p.file_name().unwrap().to_string_lossy(),"public":saved["public"]})
             } else {
                 json!({"mode":"public","public":ver})
             };
+            pref["versionSource"] = json!(version_source);
             atomic(&dir.join("library.json"), &serde_json::to_vec(&pref)?)?
         }
         Ok(Self {
             dir: dir.into(),
             catalog,
             version: ver,
+            preferred,
+            version_source,
             snapshot,
             hashes,
+            asset_source,
+            mirror: Mutex::new(mirror),
             remote: Mutex::new(remote),
             work: Mutex::new(()),
             audio: Mutex::new(None),
@@ -355,7 +528,7 @@ impl Library {
             .context("找不到语音")
     }
     pub fn status(&self, local: &str, ffmpeg: Option<PathBuf>) -> V {
-        json!({"ready":self.groups().next().is_some(),"mode":if self.snapshot.is_some(){"local"}else{"public"},"dataVersion":text(&self.version,"dataVersion"),"assetVersion":text(&self.version,"assetVersion"),"appVersion":text(&self.version,"appVersion"),"localServerDir":local,"hasLocalServer":!local.is_empty()&&Path::new(local).join("active-snapshot.json").is_file(),"bundleCount":self.hashes.len(),"ffmpegAvailable":ffmpeg.is_some(),"ffmpegPath":ffmpeg})
+        json!({"versionSource":self.version_source.filter(|_|self.snapshot.is_none()),"ready":self.groups().next().is_some(),"mode":if self.snapshot.is_some(){"local"}else{"public"},"dataVersion":text(&self.version,"dataVersion"),"assetVersion":text(&self.version,"assetVersion"),"appVersion":text(&self.version,"appVersion"),"localServerDir":local,"hasLocalServer":!local.is_empty()&&Path::new(local).join("active-snapshot.json").is_file(),"bundleCount":self.hashes.len(),"ffmpegAvailable":ffmpeg.is_some(),"ffmpegPath":ffmpeg})
     }
     pub fn bundle(&self, name: &str) -> Result<Vec<u8>> {
         ensure!(
@@ -387,28 +560,50 @@ impl Library {
             self.hashes.contains_key(name),
             "资源尚未同步或不存在 {name}"
         );
+        let prefer_mirror = self.mirror.acquire().is_some();
+        let raw = self.asset_source.fetch(
+            prefer_mirror,
+            || self.official_bundle(name),
+            || {
+                let mut mirror = self.mirror.acquire();
+                if mirror.is_none() {
+                    *mirror = Some(mirror::Mirror::load(&self.dir, &self.version, true)?);
+                }
+                mirror.as_ref().context("缺少镜像索引")?.bundle(name, hash)
+            },
+        )?;
+        atomic(&path, &raw)?;
+        Ok(raw)
+    }
+    fn official_bundle(&self, name: &str) -> Result<Vec<u8>> {
         let a = segment(text(&self.version, "assetVersion"))?;
         let h = segment(text(&self.version, "assetHash"))?;
-        let mut guard = self.remote.lock().unwrap();
+        let mut guard = self.remote.acquire();
         for attempt in 0..2 {
             if guard.is_none() {
-                *guard = Some(Remote::open(&self.version)?)
+                *guard = Some(Remote::open(&self.version, self.preferred)?)
             }
             let r = guard.as_ref().unwrap();
-            let response = r
-                .client
-                .get(format!(
-                    "{}.sekai.colorfulpalette.org/{a}/{h}/android/{name}",
-                    r.base
-                ))
-                .header(reqwest::header::COOKIE, r.grant.clone())
-                .send()?;
-            if response.status() == 403 && attempt == 0 {
+            let response = retry(|| {
+                r.client
+                    .get(format!(
+                        "{}.sekai.colorfulpalette.org/{a}/{h}/android/{name}",
+                        r.base
+                    ))
+                    .header(reqwest::header::COOKIE, r.grant.clone())
+                    .send()?
+                    .error_for_status()?
+                    .bytes()
+            });
+            if response
+                .as_ref()
+                .is_err_and(|e| e.status() == Some(reqwest::StatusCode::FORBIDDEN))
+                && attempt == 0
+            {
                 *guard = None;
                 continue;
             }
-            let raw = response.error_for_status()?.bytes()?;
-            atomic(&path, &raw)?;
+            let raw = response?;
             return Ok(raw.to_vec());
         }
         bail!("资源下载失败")
@@ -489,6 +684,19 @@ pub fn import_resources(source: &Path, dir: &Path) -> Result<Library> {
 mod tests {
     use super::*;
     #[test]
+    fn auto_falls_back_but_explicit_asset_sources_do_not() -> Result<()> {
+        let fail = || -> Result<u32> { bail!("unavailable") };
+        assert_eq!(AssetSource::Auto.fetch(false, fail, || Ok(1))?, 1);
+        assert_eq!(AssetSource::Auto.fetch(true, || Ok(2), fail)?, 2);
+        assert!(AssetSource::Official
+            .fetch(false, fail, || panic!())
+            .is_err());
+        assert!(AssetSource::MoeSekai
+            .fetch(true, || panic!(), fail)
+            .is_err());
+        Ok(())
+    }
+    #[test]
     fn projected_index_preserves_hashes_and_ignores_unrelated_assets() -> Result<()> {
         use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
         let manifest = json!({"bundles":{
@@ -508,6 +716,35 @@ mod tests {
         assert!(index(&packed[..packed.len() - 1]).is_err());
         Ok(())
     }
+    #[test]
+    fn master_source_priority_and_legacy_config() -> Result<()> {
+        use MasterSource::*;
+        let previous: crate::Config = serde_json::from_str(r#"{"outputDir":"old"}"#)?;
+        assert_eq!(previous.master_source, MoeSekai);
+        assert_eq!(
+            previous.master_source.order(),
+            [MoeSekai, GitHub, Haruki, Kotori]
+        );
+        let config: crate::Config = serde_json::from_str(r#"{"masterSource":"github"}"#)?;
+        assert_eq!(
+            config.master_source.order(),
+            [GitHub, MoeSekai, Haruki, Kotori]
+        );
+        assert_eq!(Kotori.order(), [Kotori, MoeSekai, GitHub, Haruki]);
+        assert!(Kotori
+            .table_url("gameCharacters")
+            .ends_with("/master/gameCharacters.json"));
+        let v = Kotori.normalize(json!({"app_version":"7.2.0","data_version":"7.2.0.11","asset_version":"7.2.0.10","app_hash":"a","asset_hash":"b"}))?;
+        assert_eq!(v["assetVersion"], "7.2.0.10");
+        assert!(Haruki.normalize(json!({"dataVersion":".."})).is_err());
+        assert_eq!(MasterSource::list()[1]["url"], GitHub.url());
+        assert!(
+            serde_json::from_str::<crate::Config>(r#"{"masterSource":"https://example.org"}"#)
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn path_segments() {
         for name in ["../secret", ".", "..", "x/y", "c:\\data", ""] {

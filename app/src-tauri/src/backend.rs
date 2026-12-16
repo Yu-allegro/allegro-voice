@@ -1,4 +1,4 @@
-use crate::{assets, catalog, export, library::Library, num, text, Paths};
+use crate::{assets, catalog, export, library::Library, num, text, LockExt, Paths};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -36,7 +36,11 @@ pub fn supervise(child: &Child) -> std::io::Result<OwnedHandle> {
 }
 
 #[derive(Default)]
-pub struct Backend(Mutex<Option<Arc<Library>>>);
+pub struct Backend {
+    catalog: Mutex<Option<Arc<Library>>>,
+    load: Mutex<()>,
+    cache: std::sync::RwLock<()>,
+}
 impl Paths {
     pub fn check_output(&self, dir: &Path) -> Result<()> {
         let cfg = self.load().map_err(anyhow::Error::msg)?;
@@ -64,13 +68,52 @@ impl Paths {
 fn dispatch(app: &tauri::AppHandle, op: &str, args: Value) -> Result<Value> {
     let paths = app.state::<Paths>();
     let exports = app.state::<export::Exports>();
+    let backend = app.state::<Backend>();
+    let dir = paths.data.join("data-cache");
+    if op == "clean_cache" {
+        let _exclusive = backend
+            .cache
+            .try_write()
+            .map_err(|_| anyhow::anyhow!("资源仍在使用，请稍后再试"))?;
+        ensure!(
+            !exports.active() && !crate::update::installing(),
+            "导出或更新期间无法清理缓存"
+        );
+        let all = match text(&args, "mode") {
+            "all" => true,
+            "old" => false,
+            _ => bail!("未知清理范围"),
+        };
+        if let Some(lib) = backend.catalog.acquire().as_ref() {
+            *lib.audio.acquire() = None;
+        }
+        return crate::cache::inspect(&dir, Some(all));
+    }
+    let _read = backend.cache.read().unwrap_or_else(|e| e.into_inner());
     match op {
+        "initialized" => {
+            if !paths.smoke {
+                crate::update::initialized()?;
+            }
+            return Ok(Value::Null);
+        }
+        "cache_stats" => return crate::cache::inspect(&dir, None),
         "shared" => {
             exports.push_shared(
                 text(&args, "jobId"),
                 args["frame"].as_u64().context("缺少帧编号")? as usize,
             )?;
             return Ok(Value::Null);
+        }
+        "temporary" => {
+            let out = Path::new(text(&args, "outputDir"));
+            paths.check_output(out)?;
+            let pattern = regex::Regex::new(r"^\.voice-[a-f0-9]{16}\.tmp\.(mp4|webm|mov)$")?;
+            let count = std::fs::read_dir(out)?
+                .flatten()
+                .filter(|e| pattern.is_match(&e.file_name().to_string_lossy()))
+                .count();
+            return Ok(json!(count));
         }
         "checkpoint" => {
             crate::atomic(
@@ -89,41 +132,45 @@ fn dispatch(app: &tauri::AppHandle, op: &str, args: Value) -> Result<Value> {
         _ => {}
     }
     let cfg = paths.load().map_err(anyhow::Error::msg)?;
-    let backend = app.state::<Backend>();
     let mode = if op == "sync" {
         text(&args, "mode")
     } else {
         "resume"
     };
-    let dir = paths.data.join("data-cache");
-    // Serialize loads so a concurrent cache miss cannot publish a stale catalog.
-    let mut slot = backend.0.lock().unwrap();
-    let current = slot.clone();
-    let lib = if op == "import" {
-        ensure!(
-            current.as_ref().is_none_or(|l| l.groups().next().is_none()),
-            "仅空语音库支持导入旧版资源"
-        );
-        let parent = app.path().data_dir()?;
-        let path = ["allegro-voice-app", "Allegro Voice"]
-            .iter()
-            .map(|v| parent.join(v).join("data-cache"))
-            .find(|p| p.join("master").is_dir())
-            .context("找不到旧版资源目录")?;
-        let new = Arc::new(crate::library::import_resources(&path, &dir)?);
-        *slot = Some(new.clone());
-        new
-    } else {
-        match current {
-            Some(l) if op != "sync" && op != "reload" => l,
-            _ => {
-                let new = Arc::new(Library::load(&dir, &cfg.local_server_dir, mode)?);
-                *slot = Some(new.clone());
-                new
-            }
+    let current = backend.catalog.acquire().clone();
+    let lib = match current {
+        Some(lib) if !matches!(op, "sync" | "reload" | "import") => lib,
+        _ => {
+            // Only publishers serialize. Readers continue using the previous snapshot.
+            let _load = backend.load.acquire();
+            let current = backend.catalog.acquire().clone();
+            let next = if op == "import" {
+                ensure!(
+                    current.as_ref().is_none_or(|l| l.groups().next().is_none()),
+                    "仅空语音库支持导入旧版资源"
+                );
+                let parent = app.path().data_dir()?;
+                let path = ["allegro-voice-app", "Allegro Voice"]
+                    .iter()
+                    .map(|v| parent.join(v).join("data-cache"))
+                    .find(|p| p.join("master").is_dir())
+                    .context("找不到旧版资源目录")?;
+                Arc::new(crate::library::import_resources(&path, &dir)?)
+            } else if let Some(lib) = current.filter(|_| !matches!(op, "sync" | "reload")) {
+                lib
+            } else {
+                Arc::new(Library::load_with_source(
+                    &dir,
+                    &cfg.local_server_dir,
+                    mode,
+                    cfg.master_source,
+                    cfg.asset_source,
+                )?)
+            };
+            *backend.catalog.acquire() = Some(next.clone());
+            next
         }
     };
-    drop(slot);
     match op {
         "catalog" | "import" | "sync" | "reload" => {
             let mut cat = lib.catalog.clone();
@@ -182,7 +229,13 @@ pub async fn native(app: tauri::AppHandle, op: String, args: Value) -> Result<Va
     .await
     .map_err(|e| e.to_string())?
 }
-fn read_asset(root: &Path, raw: &str) -> Result<(&'static str, Vec<u8>)> {
+struct Asset {
+    mime: &'static str,
+    tag: String,
+    bytes: Option<Vec<u8>>,
+}
+fn read_asset(root: &Path, raw: &str, previous: Option<&str>) -> Result<Asset> {
+    use std::{io::Read, os::windows::fs::MetadataExt};
     let name = percent_encoding::percent_decode_str(raw).decode_utf8()?;
     ensure!(
         !name.contains(['\\', ':'])
@@ -200,22 +253,81 @@ fn read_asset(root: &Path, raw: &str) -> Result<(&'static str, Vec<u8>)> {
         Some("moc3") => "application/octet-stream",
         _ => bail!("无效资源"),
     };
-    Ok((kind, std::fs::read(path)?))
+    let mut file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    let tag = format!(
+        "W/\"{:x}-{:x}-{:x}\"",
+        meta.creation_time(),
+        meta.last_write_time(),
+        meta.len()
+    );
+    let bytes = if previous == Some(&tag) {
+        None
+    } else {
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        file.read_to_end(&mut buf)?;
+        Some(buf)
+    };
+    Ok(Asset {
+        mime: kind,
+        tag,
+        bytes,
+    })
+}
+#[test]
+fn revalidate_repaired_asset() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let path = root.join("a.png");
+    crate::atomic(&path, b"old")?;
+    let old = read_asset(root, "a.png", None)?;
+    assert!(read_asset(root, "a.png", Some(&old.tag))?.bytes.is_none());
+    crate::atomic(&path, b"repaired")?;
+    assert_eq!(
+        read_asset(root, "a.png", Some(&old.tag))?.bytes.unwrap(),
+        b"repaired"
+    );
+    assert!(read_asset(root, "%2e%2e/a.png", None).is_err());
+    Ok(())
 }
 pub fn asset(
     ctx: tauri::UriSchemeContext<'_, tauri::Wry>,
     req: tauri::http::Request<Vec<u8>>,
-) -> tauri::http::Response<Vec<u8>> {
+    responder: tauri::UriSchemeResponder,
+) {
     let root = ctx
         .app_handle()
         .state::<Paths>()
         .data
         .join("data-cache/unpacked");
-    let res = tauri::http::Response::builder()
-        .header("Access-Control-Allow-Origin", "http://tauri.localhost")
-        .header("X-Content-Type-Options", "nosniff");
-    match read_asset(&root, req.uri().path().trim_start_matches('/')) {
-        Ok((mime, bytes)) => res.header("Content-Type", mime).body(bytes).unwrap(),
-        Err(_) => res.status(404).body(Vec::new()).unwrap(),
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let origin = match req.headers().get("Origin").and_then(|v| v.to_str().ok()) {
+            Some("https://tauri.localhost") => "https://tauri.localhost",
+            _ => "http://tauri.localhost",
+        };
+        let res = tauri::http::Response::builder()
+            .header("Access-Control-Allow-Origin", origin)
+            .header("Vary", "Origin")
+            // Paths hash names, not contents. Repaired assets can reuse the same URL.
+            .header("Cache-Control", "private, no-cache")
+            .header("X-Content-Type-Options", "nosniff");
+        let previous = req
+            .headers()
+            .get("If-None-Match")
+            .and_then(|v| v.to_str().ok());
+        responder.respond(
+            match read_asset(&root, req.uri().path().trim_start_matches('/'), previous) {
+                Ok(asset) => {
+                    let res = res
+                        .header("Content-Type", asset.mime)
+                        .header("ETag", asset.tag);
+                    match asset.bytes {
+                        Some(bytes) => res.body(bytes).unwrap(),
+                        None => res.status(304).body(Vec::new()).unwrap(),
+                    }
+                }
+                Err(_) => res.status(404).body(Vec::new()).unwrap(),
+            },
+        );
+    });
 }

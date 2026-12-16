@@ -92,7 +92,9 @@ fn client() -> Result<Client> {
         .user_agent(concat!("AllegroVoice-Studio/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(120))
+        // blocking::Response::read applies this timeout per read, including
+        // when a slow but progressing download exceeds it in total.
+        .timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() < 5
                 && matches!(
@@ -111,6 +113,13 @@ fn client() -> Result<Client> {
         }))
         .build()?)
 }
+fn check_status(status: reqwest::StatusCode) -> Result<()> {
+    if matches!(status.as_u16(), 403 | 429) {
+        bail!("GitHub 限制了当前请求，请稍后重试，或前往发布页手动下载。");
+    }
+    ensure!(status.is_success(), "GitHub 返回 {status}");
+    Ok(())
+}
 fn latest(client: &Client) -> Result<Option<Update>> {
     let response = client
         .get(format!(
@@ -119,15 +128,17 @@ fn latest(client: &Client) -> Result<Option<Update>> {
         .timeout(Duration::from_secs(20))
         .send()
         .context("无法连接 GitHub，请检查网络")?;
-    ensure!(
-        response.status().is_success(),
-        "检查更新失败，GitHub 返回 {}",
-        response.status()
-    );
+    check_status(response.status())?;
     let releases: Vec<Value> = serde_json::from_reader(response.take(8 * 1024 * 1024))?;
     select(&releases, &Version::parse(CURRENT)?)
 }
-fn verified(mut stream: impl Read, release: &Update, dir: &Path) -> Result<NamedTempFile> {
+fn verified(
+    mut stream: impl Read,
+    release: &Update,
+    dir: &Path,
+    mut report: impl FnMut(u64),
+) -> Result<NamedTempFile> {
+    let mut last = std::time::Instant::now();
     let mut tmp =
         NamedTempFile::new_in(dir).context("程序目录不可写，请将 Studio 放在可写目录后重试")?;
     let mut sha = Sha256::new();
@@ -142,6 +153,10 @@ fn verified(mut stream: impl Read, release: &Update, dir: &Path) -> Result<Named
         ensure!(bytes <= release.size, "更新包超过预期大小");
         sha.update(&buf[..n]);
         tmp.write_all(&buf[..n])?;
+        if bytes == release.size || last.elapsed() >= Duration::from_millis(150) {
+            report(bytes);
+            last = std::time::Instant::now();
+        }
     }
     ensure!(
         bytes == release.size && format!("{:x}", sha.finalize()) == release.digest,
@@ -165,6 +180,9 @@ fn replace(
         .keep();
     let backup = backup_dir.join("AllegroVoice.exe");
     fs::rename(exe, &backup).context("无法移动旧版本，请检查文件权限")?;
+    if let Ok(hash) = backup_digest(&backup) {
+        let _ = fs::write(backup_dir.join(".studio-backup"), hash);
+    }
     let installed = tmp.into_temp_path().persist_noclobber(exe);
     if let Err(err) = installed {
         if !exe.exists() {
@@ -181,7 +199,63 @@ fn replace(
     }
     Ok(())
 }
-fn install(version: &str, digest: &str) -> Result<()> {
+// Keep only backups made by this updater. Never recursively delete a
+// directory, or discard a file replaced by the user after installation.
+fn backup_digest(exe: &Path) -> Result<String> {
+    let mut file = fs::File::open(exe)?;
+    ensure!(file.metadata()?.len() <= MAX_BYTES, "备份文件过大");
+    let mut sha = Sha256::new();
+    std::io::copy(&mut file, &mut sha)?;
+    Ok(format!("{:x}", sha.finalize()))
+}
+fn prune(dir: &Path) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    let mut backups = vec![];
+    for entry in fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("Studio-backup-2.")
+        {
+            continue;
+        }
+        let marker = path.join(".studio-backup");
+        let exe = path.join("AllegroVoice.exe");
+        if [&path, &marker, &exe].iter().any(|p| {
+            !p.symlink_metadata()
+                .is_ok_and(|m| m.file_attributes() & 0x400 == 0)
+        }) {
+            continue;
+        }
+        let meta = marker.metadata()?;
+        if meta.len() == 64 && exe.is_file() {
+            backups.push((meta.modified()?, path));
+        }
+    }
+    backups.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, path) in backups.into_iter().skip(2) {
+        let marker = path.join(".studio-backup");
+        let exe = path.join("AllegroVoice.exe");
+        if backup_digest(&exe)? == fs::read_to_string(&marker)? {
+            fs::remove_file(exe)?;
+            fs::remove_file(marker)?;
+            let _ = fs::remove_dir(path);
+        }
+    }
+    Ok(())
+}
+pub fn initialized() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    if exe
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("AllegroVoice.exe"))
+    {
+        prune(exe.parent().context("找不到应用目录")?)?;
+    }
+    Ok(())
+}
+fn install(version: &str, digest: &str, progress: tauri::ipc::Channel<u64>) -> Result<()> {
     let client = client()?;
     let release = latest(&client)?.context("没有可用的新版")?;
     ensure!(
@@ -194,12 +268,15 @@ fn install(version: &str, digest: &str) -> Result<()> {
         filename(version)
     );
     let response = client.get(url).send().context("下载失败，请检查网络")?;
-    ensure!(
-        response.status().is_success(),
-        "下载更新失败，GitHub 返回 {}",
-        response.status()
-    );
-    let file = verified(response, &release, exe.parent().context("找不到应用目录")?)?;
+    check_status(response.status())?;
+    let file = verified(
+        response,
+        &release,
+        exe.parent().context("找不到应用目录")?,
+        |bytes| {
+            let _ = progress.send(bytes);
+        },
+    )?;
     replace(&exe, file, |path| Command::new(path).spawn().map(|_| ()))
 }
 #[tauri::command]
@@ -213,7 +290,12 @@ pub async fn check_update() -> Result<Option<Update>, String> {
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
-pub async fn install_update(app: AppHandle, version: String, digest: String) -> Result<(), String> {
+pub async fn install_update(
+    app: AppHandle,
+    version: String,
+    digest: String,
+    progress: tauri::ipc::Channel<u64>,
+) -> Result<(), String> {
     if INSTALLING.swap(true, Ordering::SeqCst) {
         return Err("正在安装更新".into());
     }
@@ -222,7 +304,7 @@ pub async fn install_update(app: AppHandle, version: String, digest: String) -> 
         return Err("测试或导出期间无法安装更新".into());
     }
     let result = tauri::async_runtime::spawn_blocking(move || {
-        install(&version, &digest).map_err(|e| format!("{e:#}"))
+        install(&version, &digest, progress).map_err(|e| format!("{e:#}"))
     })
     .await
     .map_err(|e| e.to_string())
@@ -240,6 +322,38 @@ mod tests {
     use serde_json::json;
     fn release(v: &str) -> Value {
         json!({"draft":false,"tag_name":format!("v{v}"),"assets":[{"name":filename(v),"state":"uploaded","size":3,"digest":format!("sha256:{:x}",Sha256::digest(b"new"))}]})
+    }
+    #[test]
+    fn progress_and_backup_retention() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let update = select(&[release("2.1.0")], &Version::parse("2.0.0")?)?.unwrap();
+        let mut received = 0;
+        let _tmp = verified(&b"new"[..], &update, root, |n| received = n)?;
+        assert_eq!(received, 3);
+        for i in 0..4 {
+            let path = root.join(format!("Studio-backup-2.0.0-{i}"));
+            fs::create_dir(&path)?;
+            let exe = path.join("AllegroVoice.exe");
+            fs::write(&exe, b"old")?;
+            if i != 0 {
+                fs::write(path.join(".studio-backup"), backup_digest(&exe)?)?;
+            }
+        }
+        prune(root)?;
+        assert_eq!(
+            fs::read_dir(root)?
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .count(),
+            3
+        );
+        assert!(root.join("Studio-backup-2.0.0-0/AllegroVoice.exe").exists());
+        assert!(check_status(reqwest::StatusCode::TOO_MANY_REQUESTS)
+            .unwrap_err()
+            .to_string()
+            .contains("手动下载"));
+        Ok(())
     }
     #[test]
     fn versions_and_channels() -> Result<()> {
@@ -272,14 +386,18 @@ mod tests {
         fs::write(&exe, b"old")?;
         let update = select(&[release("2.0.0")], &Version::parse("2.0.0-alpha.1")?)?.unwrap();
         for invalid in [b"no".as_slice(), b"bad", b"more"] {
-            assert!(verified(invalid, &update, dir).is_err());
+            assert!(verified(invalid, &update, dir, |_| {}).is_err());
         }
-        assert!(replace(&exe, verified(&b"new"[..], &update, dir)?, |_| Err(
-            std::io::Error::other("test")
-        ))
-        .is_err());
+        assert!(
+            replace(&exe, verified(&b"new"[..], &update, dir, |_| {})?, |_| Err(
+                std::io::Error::other("test")
+            ))
+            .is_err()
+        );
         assert_eq!(fs::read(&exe)?, b"old");
-        replace(&exe, verified(&b"new"[..], &update, dir)?, |_| Ok(()))?;
+        replace(&exe, verified(&b"new"[..], &update, dir, |_| {})?, |_| {
+            Ok(())
+        })?;
         assert_eq!(fs::read(&exe)?, b"new");
         Ok(())
     }

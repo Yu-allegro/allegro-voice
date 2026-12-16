@@ -1,4 +1,4 @@
-use crate::{backend::supervise, Paths};
+use crate::{backend::supervise, LockExt, Paths};
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -92,8 +92,13 @@ struct Active {
     _guard: OwnedHandle,
     job: Arc<Mutex<Option<Job>>>,
 }
+type Encoder = (&'static str, &'static [&'static str]);
+type ProbeKey = (PathBuf, String, String);
 #[derive(Default)]
-pub struct Exports(Mutex<Option<Active>>);
+pub struct Exports {
+    active_job: Mutex<Option<Active>>,
+    encoders: Mutex<std::collections::HashMap<ProbeKey, Encoder>>,
+}
 pub fn ffmpeg(path: &str) -> Option<PathBuf> {
     if !path.trim().is_empty() {
         let p = PathBuf::from(path.trim());
@@ -112,12 +117,7 @@ fn cmd(p: &Path) -> Command {
         .stdout(Stdio::null());
     c
 }
-fn encoder(
-    exe: &Path,
-    size: &str,
-    fps: &str,
-    hardware: bool,
-) -> (&'static str, &'static [&'static str]) {
+fn encoder(exe: &Path, size: &str, fps: &str, hardware: bool) -> Encoder {
     if hardware {
         for (name, opts) in [
             (
@@ -166,16 +166,27 @@ fn encoder(
     }
     (
         "libx264",
-        &["-preset", "veryfast", "-crf", "16", "-threads", "4"],
+        &["-preset", "veryfast", "-crf", "16", "-threads", "0"],
     )
 }
 impl Exports {
     pub fn active(&self) -> bool {
-        self.0.lock().unwrap().is_some()
+        self.active_job.acquire().is_some()
+    }
+    fn encoder(&self, exe: &Path, size: &str, fps: &str, hardware: bool) -> Encoder {
+        if !hardware {
+            return encoder(exe, size, fps, false);
+        }
+        let key = (exe.to_owned(), size.to_owned(), fps.to_owned());
+        if let Some(found) = self.encoders.acquire().get(&key) {
+            return *found;
+        }
+        let result = encoder(exe, size, fps, true);
+        self.encoders.acquire().insert(key, result);
+        result
     }
     pub fn start(&self, paths: &Paths, opt: Options) -> Result<Value> {
-        let mut slot = self.0.lock().unwrap();
-        ensure!(slot.is_none(), "已有导出任务");
+        ensure!(!self.active(), "已有导出任务");
         ensure!(!crate::update::installing(), "正在更新，请重启后再导出");
         let cfg = paths.load().map_err(anyhow::Error::msg)?;
         let exe = ffmpeg(&cfg.ffmpeg_path).context("未找到 FFmpeg，请在设置中指定路径")?;
@@ -237,7 +248,7 @@ impl Exports {
                     codec = "copy";
                     c.args(["-c:v", "copy"]);
                 } else {
-                    let (name, opts) = encoder(&exe, &size, &fps, opt.hardware);
+                    let (name, opts) = self.encoder(&exe, &size, &fps, opt.hardware);
                     codec = name;
                     c.args(["-vf", &raw_filter("yuv420p"), "-c:v", name])
                         .args(opts)
@@ -272,6 +283,10 @@ impl Exports {
                     &raw_filter("yuva420p"),
                     "-c:v",
                     "libvpx-vp9",
+                    "-deadline",
+                    "good",
+                    "-cpu-used",
+                    "2",
                     "-crf",
                     "24",
                     "-b:v",
@@ -309,6 +324,9 @@ impl Exports {
         if ext != "webm" {
             c.arg("-movie_timescale").arg(rate.to_string());
         }
+        let mut slot = self.active_job.acquire();
+        ensure!(slot.is_none(), "已有导出任务");
+        ensure!(!crate::update::installing(), "正在更新，请重启后再导出");
         let mut child = c
             .args([
                 "-af",
@@ -362,9 +380,8 @@ impl Exports {
         Ok(status)
     }
     fn job(&self, id: &str) -> Result<Arc<Mutex<Option<Job>>>> {
-        self.0
-            .lock()
-            .unwrap()
+        self.active_job
+            .acquire()
             .as_ref()
             .filter(|j| j.id == id)
             .map(|j| j.job.clone())
@@ -372,7 +389,7 @@ impl Exports {
     }
     pub fn push_shared(&self, id: &str, frame: usize) -> Result<()> {
         let job = self.job(id)?;
-        let mut lock = job.lock().unwrap();
+        let mut lock = job.acquire();
         let j = lock.as_mut().context("导出任务已结束")?;
         ensure!(
             frame == j.frames && frame < j.expected,
@@ -387,7 +404,7 @@ impl Exports {
     }
     fn push(&self, id: &str, bytes: &[u8], first: usize, count: usize) -> Result<()> {
         let job = self.job(id)?;
-        let mut lock = job.lock().unwrap();
+        let mut lock = job.acquire();
         let j = lock.as_mut().context("导出任务已结束")?;
         ensure!(
             first == j.frames
@@ -408,7 +425,7 @@ impl Exports {
     }
     pub fn finish(&self, id: &str) -> Result<Value> {
         let job = self.job(id)?;
-        let mut j = job.lock().unwrap().take().context("导出任务已结束")?;
+        let mut j = job.acquire().take().context("导出任务已结束")?;
         let result = self.finalize(id, &mut j);
         self.cancel(Some(id));
         result
@@ -432,7 +449,7 @@ impl Exports {
         let size = j.tmp.metadata()?.len();
         // Cancel and publication are serialized. A canceled or replaced job
         // can never publish, even if FFmpeg already exited successfully.
-        let mut slot = self.0.lock().unwrap();
+        let mut slot = self.active_job.acquire();
         ensure!(slot.as_ref().is_some_and(|s| s.id == id), "已取消导出");
         fs::rename(&j.tmp, &j.out).with_context(|| {
             format!(
@@ -447,9 +464,8 @@ impl Exports {
     }
     pub fn cancel(&self, id: Option<&str>) {
         let active = self
-            .0
-            .lock()
-            .unwrap()
+            .active_job
+            .acquire()
             .take_if(|j| id.is_none_or(|i| i == j.id));
         drop(active);
     }
@@ -510,6 +526,32 @@ pub async fn frames(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn color_metadata_matches_h264_and_container() {
+        for (color, range, matrix, flag, coeff) in [
+            (VideoColor::Full709, "pc", "bt709", 1, 1),
+            (VideoColor::Limited709, "tv", "bt709", 0, 1),
+            (VideoColor::Full601, "pc", "smpte170m", 1, 6),
+            (VideoColor::Limited601, "tv", "smpte170m", 0, 6),
+        ] {
+            for copy in [true, false] {
+                let mut command = Command::new("ffmpeg");
+                color.apply(&mut command, copy);
+                let args = command
+                    .get_args()
+                    .map(|a| a.to_str().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(args[..4], ["-color_range", range, "-colorspace", matrix]);
+                assert_eq!(args.contains(&"-bsf:v"), copy);
+                if copy {
+                    let filter = args.last().unwrap();
+                    assert!(filter.contains(&format!("video_full_range_flag={flag}:")));
+                    assert!(filter.ends_with(&format!("matrix_coefficients={coeff}")));
+                }
+            }
+        }
+    }
+
     #[test]
     fn canceled_job_keeps_previous_output() -> Result<()> {
         if ffmpeg("").is_none() {
@@ -573,7 +615,7 @@ mod tests {
         let id = crate::text(&info, "jobId");
         exports.push(id, &vec![0; 64 * 64 * 4 * 30], 0, 30)?;
         assert!(exports.push(id, &[0; 64 * 64 * 4], 30, 1).is_err());
-        let mut finishing = exports.job(id)?.lock().unwrap().take().unwrap();
+        let mut finishing = exports.job(id)?.acquire().take().unwrap();
         drop(finishing.child.stdin.take());
         assert!(finishing.child.wait()?.success());
         assert!(exports.active());

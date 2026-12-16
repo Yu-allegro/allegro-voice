@@ -288,6 +288,20 @@ pub fn export_text(group: &V, out: &Path) -> Result<V> {
 mod tests {
     use super::*;
     #[test]
+    fn birthday_window_groups_related_lines_in_speaker_order() {
+        let master = json!({"gameCharacters":[{"id":1,"givenName":"Test"}],"systemLive2ds":[
+          {"id":2,"characterId":2,"voice":"system_birthday_001_add2026_001","publishedAt":50},
+          {"id":3,"characterId":1,"publishedAt":50},
+          {"id":1,"characterId":1,"publishedAt":20}
+        ]});
+        let cat = build(&master, |_| true);
+        let group = &cat["birthdayGroups"][0];
+        assert_eq!(group["key"], "birthday_2026_001");
+        assert_eq!(group["entries"][0]["id"], 3);
+        assert_eq!(group["entries"][1]["id"], 2);
+        assert_eq!(cat["otherGroups"][0]["entries"][0]["id"], 1);
+    }
+    #[test]
     fn virtual_singer_prefers_the_matching_unit_and_existing_motion() {
         let master = json!({"character2ds":[
             {"characterType":"game_character","characterId":21,"assetName":"v2_21miku","unit":"piapro"}

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod assets;
+mod cache;
 mod catalog;
 mod export;
 mod library;
@@ -27,6 +28,15 @@ fn atomic(p: &std::path::Path, data: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 mod backend;
+
+trait LockExt<T> {
+    fn acquire(&self) -> std::sync::MutexGuard<'_, T>;
+}
+impl<T> LockExt<T> for std::sync::Mutex<T> {
+    fn acquire(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+}
 use backend::Backend;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
@@ -37,6 +47,8 @@ use tauri::{Manager, State};
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Config {
+    master_source: library::MasterSource,
+    asset_source: library::AssetSource,
     local_server_dir: String,
     ffmpeg_path: String,
     output_dir: String,
@@ -67,9 +79,9 @@ fn software_rendering() -> bool {
 #[tauri::command]
 fn app_info(paths: State<Paths>) -> Value {
     json!({"platform":"tauri", "shellVersion":env!("CARGO_PKG_VERSION"),
+        "masterSources":library::MasterSource::list(),"mirrorUrl":library::MIRROR_URL,
         "softwareRendering":software_rendering(),
         "checkpoint":read_json(&paths.data.join("batch.json")).ok(),
-        "webVersion":env!("CARGO_PKG_VERSION"), "otaActive":false,
         "defaultOutputDir":paths.output,"cacheDir":paths.data.join("data-cache"),"smoke":paths.smoke, "smokeGroup":paths.smoke_group,
         "smokeBench":paths.smoke && env::var("ALLEGRO_TEST_BENCH").as_deref()==Ok("1"),
         "smokeStress":paths.smoke && env::var("ALLEGRO_TEST_STRESS").as_deref()==Ok("1"),
@@ -80,9 +92,34 @@ fn load_config(paths: State<Paths>) -> Result<Config, String> {
     paths.load()
 }
 #[tauri::command]
-fn save_config(paths: State<Paths>, cfg: Config) -> Result<(), String> {
+async fn save_config(paths: State<'_, Paths>, cfg: Config) -> Result<(), String> {
+    let file = paths.data.join("settings.json");
+    tauri::async_runtime::spawn_blocking(move || save_settings(&file, cfg))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn save_settings(file: &std::path::Path, cfg: Config) -> Result<(), String> {
+    let output = std::path::Path::new(&cfg.output_dir);
+    if !output.is_absolute() {
+        return Err("导出目录须使用绝对路径".into());
+    }
+    if !cfg.ffmpeg_path.is_empty() && export::ffmpeg(&cfg.ffmpeg_path).is_none() {
+        return Err("请选择存在的 FFmpeg 程序（.exe 绝对路径）".into());
+    }
+    if !cfg.local_server_dir.is_empty() {
+        let root = std::path::Path::new(&cfg.local_server_dir);
+        if !root.is_absolute() || !root.join("active-snapshot.json").is_file() {
+            return Err(
+                "本地快照目录中未找到 active-snapshot.json，请选择快照根目录或清空此项".into(),
+            );
+        }
+    }
+    fs::create_dir_all(output)
+        .and_then(|_| tempfile::NamedTempFile::new_in(output))
+        .map_err(|e| format!("导出目录不可写：{e}"))?;
     atomic(
-        &paths.data.join("settings.json"),
+        file,
         &serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())
@@ -115,7 +152,18 @@ async fn pick(window: tauri::WebviewWindow, kind: String, title: String) -> Resu
                 "jpg" | "jpeg" => "jpeg",
                 _ => return Err("不支持的图片格式".into()),
             };
-            let data = fs::read(path).map_err(|e| e.to_string())?;
+            use std::io::Read;
+            const LIMIT: u64 = 20 << 20;
+            let file = fs::File::open(path).map_err(|e| e.to_string())?;
+            let mut data = Vec::new();
+            file.take(LIMIT + 1)
+                .read_to_end(&mut data)
+                .map_err(|e| e.to_string())?;
+            if data.len() as u64 > LIMIT {
+                return Err("背景图片超过 20 MiB，请压缩后重试".into());
+            }
+            use sha2::Digest;
+            result["hash"] = json!(format!("{:x}", sha2::Sha256::digest(&data)));
             result["dataUrl"] = Value::String(format!(
                 "data:image/{mime};base64,{}",
                 STANDARD.encode(data)
@@ -125,6 +173,27 @@ async fn pick(window: tauri::WebviewWindow, kind: String, title: String) -> Resu
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn open_project(url: String) -> Result<(), String> {
+    // Only the URLs shipped with Studio can leave the WebView.
+    let projects: Value = serde_json::from_str(include_str!("../../studio/lib/projects.json"))
+        .map_err(|e| e.to_string())?;
+    if !url.starts_with("https://")
+        || !(url == "https://github.com/Yu-allegro/allegro-voice/releases"
+            || projects
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["url"] == url)))
+    {
+        return Err("不支持的项目链接".into());
+    }
+    let win = env::var_os("SystemRoot").ok_or("找不到系统目录")?;
+    Command::new(PathBuf::from(win).join("explorer.exe"))
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -182,7 +251,7 @@ fn main() {
         })
         .manage(Backend::default())
         .manage(export::Exports::default())
-        .register_uri_scheme_protocol("voice", backend::asset)
+        .register_asynchronous_uri_scheme_protocol("voice", backend::asset)
         .setup(move |app| {
             let data = match &smoke {
                 Some(p) => p.clone(),
@@ -230,6 +299,7 @@ fn main() {
             save_config,
             pick,
             open_dir,
+            open_project,
             backend::native,
             export::frames,
             export::share_frames,
@@ -246,6 +316,42 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_settings_do_not_replace_previous_config() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("settings.json");
+        let output = root.path().join("exports");
+        let config = || Config {
+            output_dir: output.to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        save_settings(&file, config()).map_err(anyhow::Error::msg)?;
+        let saved = fs::read(&file)?;
+        for invalid in [
+            Config {
+                output_dir: "relative".into(),
+                ..config()
+            },
+            Config {
+                ffmpeg_path: "missing.exe".into(),
+                ..config()
+            },
+            Config {
+                local_server_dir: output.to_string_lossy().into_owned(),
+                ..config()
+            },
+            Config {
+                output_dir: file.to_string_lossy().into_owned(),
+                ..config()
+            },
+        ] {
+            assert!(save_settings(&file, invalid).is_err());
+            assert_eq!(saved, fs::read(&file)?);
+        }
+        assert_eq!(fs::read_dir(output)?.count(), 0);
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires ALLEGRO_TEST_FIXTURE with cached voice 7348"]
     fn offline_fixture() -> anyhow::Result<()> {

@@ -4,7 +4,7 @@ import { themeFor } from './theme'
 import { useUpdates } from './updates'
 
 const invoke = vi.hoisted(() => vi.fn())
-vi.mock('./native', () => ({ invoke }))
+vi.mock('./native', () => ({ invoke, downloadChannel: (receive: (bytes: number) => void) => { receive(5); return 1 } }))
 
 describe('Studio character colors', () => {
   const guest = { accentColor: '#00BBDD' }
@@ -61,8 +61,9 @@ describe('Studio updates', () => {
     await Promise.all([updates.installUpdate(), updates.installUpdate(), updates.checkUpdate()])
     expect(invoke.mock.calls).toEqual([
       ['check_update'],
-      ['install_update', { version: release.version, digest: release.digest }],
+      ['install_update', { version: release.version, digest: release.digest, progress: 1 }],
     ])
+    expect(updates.downloaded.value).toBe(5)
     expect(updates.installing.value).toBe(false)
     expect(updates.message.value).toBe('verification failed')
   })

@@ -27,8 +27,12 @@ jobs:
           cache: 'npm'
           cache-dependency-path: 'app/package-lock.json'
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri -> target
       - run: npm --prefix app ci
       - run: npm run verify
+      - run: cargo clippy --locked --release --manifest-path app/src-tauri/Cargo.toml -- -D warnings
 
   secret-scan:
     runs-on: ubuntu-latest

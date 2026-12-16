@@ -1,9 +1,10 @@
 import { ref, watch } from 'vue'
-import { invoke } from './native'
+import { invoke, downloadChannel } from './native'
 
 type Release = { version: string; notes: string; size: number; digest: string }
 export function useUpdates() {
   const release = ref<Release>()
+  const downloaded = ref(0)
   const checking = ref(false)
   const installing = ref(false)
   const message = ref('')
@@ -27,13 +28,16 @@ export function useUpdates() {
     const next = release.value
     if (!next || checking.value || installing.value) return
     installing.value = true
+    downloaded.value = 0
     message.value = '正在下载并校验更新包，完成后将自动重启…'
     try {
-      await invoke('install_update', { version: next.version, digest: next.digest })
+      await invoke('install_update', { version: next.version, digest: next.digest,
+        progress: downloadChannel(bytes => { downloaded.value = bytes }),
+      })
     } catch (err) {
       installing.value = false
       message.value = String(err)
     }
   }
-  return { release, checking, installing, message, automatic, checkUpdate, installUpdate }
+  return { downloaded, release, checking, installing, message, automatic, checkUpdate, installUpdate }
 }

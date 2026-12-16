@@ -21,6 +21,16 @@ describe('bubbleRenderer layout', () => {
     expect(res.lines.length).toBeLessThanOrEqual(3);
   });
 
+  it('bounds measurement passes even for overflowing paragraphs', () => {
+    const sizes = new Set<number>();
+    const result = fitBubbleText('あ'.repeat(150), 484, 128, (size, s) => {
+      sizes.add(size);
+      return fixedMeasure(size, s);
+    });
+    expect(result.fontSize).toBe(FONT_MIN_PX);
+    expect(sizes.size).toBeLessThanOrEqual(5);
+  });
+
   it('shrinks font size down when text is very long, clamped at 18px', () => {
     const veryLong = 'あ'.repeat(160);
     const res = fitBubbleText(veryLong, 484, 128, fixedMeasure);

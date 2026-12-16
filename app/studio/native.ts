@@ -9,7 +9,15 @@ import type { VoiceStageEngine, StageVisualState } from './stage/VoiceStageEngin
 type Invoke = <T>(name: string, args?: object, options?: { headers: Record<string, string> }) => Promise<T>
 export const invoke: Invoke = (window as unknown as { __TAURI__: { core: { invoke: Invoke } } }).__TAURI__.core
   .invoke
-export type Config = Pick<AppConfig, 'localServerDir' | 'outputDir' | 'ffmpegPath'>
+export function downloadChannel(receive: (bytes: number) => void) {
+  const { Channel } = (window as unknown as { __TAURI__: { core: {
+    Channel: new () => { onmessage: (bytes: number) => void }
+  } } }).__TAURI__.core
+  const progress = new Channel()
+  progress.onmessage = receive
+  return progress
+}
+export type Config = AppConfig
 export type Info = AppInfo & {
   smoke: boolean
   smokeImport: boolean
@@ -24,7 +32,7 @@ export const catalog = (mode?: string) => call<CatalogData>(mode ? 'sync' : 'cat
 export const prepare = (entryId: number, costumeBundle = '') =>
   call<PreparedEntry>('prepare', { entryId, costumeBundle })
 export const pick = (kind: string, title: string) =>
-  invoke<{ path?: string; dataUrl?: string }>('pick', { kind, title })
+  invoke<{ path?: string; dataUrl?: string; hash?: string }>('pick', { kind, title })
 export const ext = (format: ExportFormat) => format.split('_')[0]
 export const join = (a: string, b: string) => a.replace(/[\\/]+$/, '') + '\\' + b
 export const frames = [

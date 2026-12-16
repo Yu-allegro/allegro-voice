@@ -1,6 +1,8 @@
 import { encodeCanvas } from './canvasEncoder';
 import { streamFrames } from './rawFrames';
 import * as PIXI from 'pixi.js';
+// Use Pixi's precompiled uniform sync so CSP can prohibit JavaScript eval.
+import '@pixi/unsafe-eval';
 import { type Cubism4InternalModel, Live2DFactory, Live2DModel, MotionPriority } from '@sekai-world/pixi-live2d-display-mulmotion/cubism4';
 import type { BackgroundPreset, LipSyncData, PreparedEntry } from '../lib/types';
 import { BUBBLE_BOTTOM, BUBBLE_WIDTH, type BubbleSprites, TAIL_HEIGHT, loadBubbleSprites, renderBubbleCanvas } from './bubbleRenderer';
@@ -110,7 +112,7 @@ export class VoiceStageEngine {
   private hdBgTex: PIXI.Texture | null = null;
   private customBgTex: PIXI.Texture | null = null;
   private loadedCustomBgUrl: string | null = null;
-  private customLoad?: Promise<void>;
+  private customLoad?: { url: string; promise: Promise<void> };
   private currentPrepared: PreparedEntry | null = null;
   private appliedBgPreset: BackgroundPreset | null = null;
   private renderedBubbleText: string | null = null;
@@ -343,13 +345,14 @@ export class VoiceStageEngine {
     const revision = this.motionSeq;
     await restart;
     if (revision !== this.motionSeq || model !== this.model || prepared !== this.currentPrepared || this.destroyed) return;
+    const dt = timeSec > 0 ? Math.min(timeSec, 1 / 60) : 1 / 60;
     if (timeSec > 0) {
       this.currentMouthOpen = 0;
       model.internalModel.update(0, model.elapsedTime);
-      model.elapsedTime += timeSec * 1000 - 1000 / 60;
+      model.elapsedTime += Math.max(0, timeSec - dt) * 1000;
     }
     model.internalModel.breath._currentTime = timeSec;
-    this.stepAt(timeSec, 1 / 60, prepared.lipSync);
+    this.stepAt(timeSec, dt, prepared.lipSync);
   }
 
   async setVisualState(next: Partial<StageVisualState>): Promise<void> {
@@ -357,22 +360,29 @@ export class VoiceStageEngine {
     const prevViewport = this.visualState.viewport;
     this.visualState = { ...this.visualState, ...next };
     if (prevViewport !== this.visualState.viewport) this.resizePreview();
-    if (next.customBgDataUrl !== undefined && next.customBgDataUrl !== this.loadedCustomBgUrl) {
-      this.loadedCustomBgUrl = next.customBgDataUrl;
-      this.customBgTex?.destroy(true);
-      this.customBgTex = null;
-      const targetUrl = next.customBgDataUrl;
-      this.customLoad = targetUrl ? PIXI.Texture.fromURL(targetUrl).then((tex) => {
-        if (this.destroyed || this.loadedCustomBgUrl !== targetUrl) tex.destroy(true);
-        else this.customBgTex = tex;
-      }).catch(() => {
-        if (this.loadedCustomBgUrl === targetUrl) {
-          this.loadedCustomBgUrl = null;
-          throw Error('无法读取自定义背景，请重新选择有效的图片');
-        }
-      }) : undefined;
+    const url = this.visualState.customBgDataUrl;
+    if (this.visualState.bgPreset === 'custom' && url && url !== this.loadedCustomBgUrl) {
+      if (this.customLoad?.url !== url) {
+        const promise = PIXI.Texture.fromURL(url).then((tex) => {
+          if (this.destroyed || this.customLoad?.promise !== promise) {
+            if (tex !== this.customBgTex) tex.destroy(true);
+            return;
+          }
+          this.customBgTex?.destroy(true);
+          this.customBgTex = tex;
+          this.loadedCustomBgUrl = url;
+        }).catch(() => {
+          if (this.customLoad?.promise === promise && this.visualState.bgPreset === 'custom'
+              && this.visualState.customBgDataUrl === url)
+            throw Error('无法读取自定义背景，请重新选择有效的图片');
+        }).finally(() => {
+          if (this.customLoad?.promise === promise) this.customLoad = undefined;
+        });
+        this.customLoad = { url, promise };
+      }
+      await this.customLoad.promise;
+      if (this.visualState.bgPreset !== 'custom' || this.visualState.customBgDataUrl !== url) return;
     }
-    if (this.customLoad) await this.customLoad;
     if (this.destroyed) return;
     this.applyVisualState();
     this.renderFrame();
@@ -451,7 +461,7 @@ export class VoiceStageEngine {
       this.currentMouthOpen = 0;
     }
     this.updateParticles(t);
-    this.model?.update(Math.max(0.001, dtSec) * 1000);
+    this.model?.update(Math.max(0, dtSec) * 1000);
     this.renderFrame();
   }
 

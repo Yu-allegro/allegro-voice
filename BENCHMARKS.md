@@ -1,5 +1,20 @@
 # Studio 2.x local verification
 
+## Studio 2.0.1 optimization check
+
+The original source and the updated Windows package alternated for three runs each on the same machine. Both builds included the added MP4 benchmark in `smoke.ts`. Each run started a fresh process against the same isolated copy of the 7.2.0.11 cache and exported 60 frames of entry 7441 at 60 fps. The timer includes encoder selection, color checks, rendering and finalization. A new process starts with an empty encoder cache.
+
+| MP4 path | Original runs (ms) | Packaged runs (ms) | Median elapsed time |
+| --- | --- | --- | --- |
+| 1920×1080, WebCodecs with stream copy | 1150.5, 1172.4, 1186.0 | 975.0, 1149.5, 1113.6 | 1172.4 → 1113.6 (5.0% lower) |
+| 3840×2160, FFmpeg NVENC with shared memory | 2730.6, 2715.4, 2762.2 | 2610.0, 2815.6, 2831.7 | 2730.6 → 2815.6 (3.1% higher) |
+
+These short runs show no consistent 4K improvement. The 4K path used FFmpeg, so the WebCodecs queue changes did not apply to its frame stream. Both sizes passed frame count, rate, limited BT.709 and audio duration checks. The existing color test passed in all three MP4 modes. FFmpeg decoded fully transparent and fully opaque pixels in the first frames of both WebM and ProRes samples.
+
+The 21-entry group test produced 1080p30 MP4s with zero start timestamps and matching audio and video durations. In a separate recovery check the checkpoint marked entry 7450 as failed and 7461 as unfinished. The packaged app rewrote only those two videos, preserved the modification times of the other 19 and cleared the checkpoint. The offline cached preparation test took 1.054 seconds for 1,000 preparations on this copy.
+
+## Earlier Studio benchmarks
+
 Windows x64, Node 24.18.1, FFmpeg 8.0 full, release builds. These results describe one workstation. Reproduction commands and fixture requirements are in [README](README.md#optional-checks). The baseline used the Studio renderer before these changes, instrumented with the same timed UHD export and seek loop. The repository moved the shared stage into Studio during this work. No 1.x deletion is counted as an optimization.
 
 ## Measurements

@@ -8,6 +8,6 @@
 - app/public 和 app/build 提供运行资源和图标。保留第三方声明。
 - .cache、app/release、app/dist-studio、app/src-tauri/target 和本地安装目录是缓存或产物，不作为开发依据。
 
-从仓库根目录执行 npm --prefix app ci 安装依赖。使用 npm run verify 验证，npm run dev 启动，npm run build:win 打包 Windows x64。Tauri 会嵌入前端构建结果，修改界面后先重新构建前端。
+从仓库根目录执行 npm --prefix app ci 安装依赖。使用 npm run verify 验证，npm run dev 启动。日常修改无需在本地重复打包。发布时优先通过 GitHub Release 工作流生成 Windows x64 产物，供应用内更新使用。仅在需要本地安装包时运行 npm run build:win。Tauri 会嵌入前端构建结果，修改界面后先重新构建前端。
 
 发布使用 v2.<minor>.<patch> 标签，可带预发布后缀。保留 ZIP 和独立更新 EXE 的命名约定。测试导入、更新或导出时使用独立的临时配置目录，保护用户的真实缓存和作品。

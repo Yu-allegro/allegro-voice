@@ -2,39 +2,37 @@
 import { computed, ref, shallowRef, onMounted, onBeforeUnmount, watch, nextTick, reactive } from 'vue'
 import {
   AudioLines,
-  Search,
+  Database,
+  X,
   RefreshCw,
   Settings2,
   Sun,
   Moon,
   ChevronDown,
   FolderOpen,
-  RotateCcw,
   Download,
   FileText,
   Check,
   CloudDownload,
-  X,
-  SlidersHorizontal,
   Clapperboard,
   Plus,
   Minus,
-  LibraryBig,
   PanelLeft,
   PanelRight,
   Volume2,
   VolumeX,
   Square,
-  ImagePlus,
-  Music2,
   MessageSquareText,
   ChevronRight,
-  Heart,
 } from 'lucide-vue-next'
 import type { CatalogData, VoiceEntry, VoiceGroup, BackgroundPreset, ExportFormat } from './lib/types'
-import { call, invoke, pick, catalog, prepare, ext, frames, render, join, type Info, type Config } from './native'
+import { call, invoke, pick, catalog, ext, frames, type Info, type Config } from './native'
 import { usePlayer } from './player'
-import { resumeIndex, type Checkpoint } from './lib/batch'
+import { normalizeTail } from './lib/inputs'
+import { useExportJob } from './useExportJob'
+import SettingsDialog from './SettingsDialog.vue'
+import StageControls from './StageControls.vue'
+import LibrarySidebar from './LibrarySidebar.vue'
 import Transport from './Transport.vue'
 import { useUpdates } from './updates'
 import { themeFor } from './theme'
@@ -51,15 +49,8 @@ function tell(message: unknown, failed = false) {
 function fail(e: unknown) {
   tell(e, true)
 }
-const {
-  release,
-  checking,
-  installing,
-  message: updateMessage,
-  automatic,
-  checkUpdate,
-  installUpdate,
-} = useUpdates()
+const updates = useUpdates()
+const { release, installing, automatic, checkUpdate } = updates
 const player = usePlayer(fail)
 const {
   engine,
@@ -81,8 +72,11 @@ const {
   clear,
 } = player
 const data = shallowRef<CatalogData>(),
-  cfg = ref<Config>({ ffmpegPath: '', localServerDir: '', outputDir: info.defaultOutputDir }),
-  draft = ref({ ...cfg.value }),
+  cfg = ref<Config>({ masterSource: 'moesekai', assetSource: 'auto', ffmpegPath: '', localServerDir: '', outputDir: info.defaultOutputDir }),
+  working = ref(false),
+  picking = ref(false),
+  volume = ref(1),
+  showSources = ref(false),
   settings = ref(false)
 const dark = ref(localStorage.theme === 'dark'),
   left = ref(true),
@@ -91,43 +85,15 @@ const dark = ref(localStorage.theme === 'dark'),
   tab = ref<'birthdayGroups' | 'otherGroups'>('birthdayGroups'),
   q = ref(''),
   favOnly = ref(false)
-function savedFavorites(): Set<string> {
-  try {
-    const keys: unknown = JSON.parse(localStorage.voiceStars || '[]')
-    if (Array.isArray(keys)) return new Set(keys.filter((key) => typeof key === 'string'))
-  } catch { /* Keep the stored value intact until the user edits favorites. */ }
-  return new Set()
-}
-const favorites = ref(savedFavorites())
-function star(g: VoiceGroup) {
-  const set = favorites.value
-  if (set.has(g.key)) set.delete(g.key)
-  else set.add(g.key)
-  localStorage.voiceStars = JSON.stringify([...set])
-}
 const group = shallowRef<VoiceGroup>(),
   entry = shallowRef<VoiceEntry>(),
   cached = ref(new Set<number>()),
   busy = ref(''),
-  progress = ref(0),
-  cancel = ref(false),
+  customHash = ref<string>(),
   syncing = ref(true)
 const theme = computed(() => themeFor(group.value, entry.value, dark.value))
-const settingsChanged = computed(() =>
-  (Object.keys(draft.value) as (keyof Config)[]).some((key) => draft.value[key] !== cfg.value[key]),
-)
-const groups = computed(() => {
-  let s = q.value.toLowerCase().trim()
-  return (data.value?.[tab.value] || []).filter(
-    (g) =>
-      (!favOnly.value || favorites.value.has(g.key)) &&
-      (!s ||
-        g.title.toLowerCase().includes(s) ||
-        g.entries.some((e) => (e.speakerLabel + e.serif + e.voice + e.id).toLowerCase().includes(s))),
-  )
-})
 const costumes = computed(() => data.value?.costumesByChar[entry.value?.characterId || 0] || [])
-const lock = computed(() => !!busy.value || syncing.value || installing.value)
+const lock = computed(() => !!busy.value || syncing.value || installing.value || picking.value || settings.value)
 const preset = ref(info.smoke ? 0 : Number(localStorage.voiceFrame) || 0),
   viewport = computed(() => frames[preset.value] || frames[0]),
   bubble = ref(''),
@@ -143,14 +109,24 @@ const options = reactive({
   fast: !info.smoke && localStorage.mp4Fast === 'true',
   fps: Number(localStorage.fps) === 30 ? 30 : 60,
 })
-const backgrounds = [
-  ['archive', '角色档案'],
-  ['home', '主界面'],
-  ['transparent', '透明'],
-  ['green', '绿幕'],
-  ['blue', '蓝幕'],
-  ['custom', '自定义'],
-] as const
+if (!info.smoke) {
+  if (['archive', 'home', 'transparent', 'green', 'blue'].includes(localStorage.voiceBg))
+    bg.value = localStorage.voiceBg
+  if (['true', 'false'].includes(localStorage.voiceBubble)) showBubble.value = localStorage.voiceBubble === 'true'
+  if (['mp4', 'webm_alpha', 'mov_alpha'].includes(localStorage.voiceFormat)) options.format = localStorage.voiceFormat
+  tail.value = normalizeTail(Number(localStorage.voiceTail), tail.value)
+  watch([bg, showBubble, tail, () => options.format], () => {
+    if (bg.value !== 'custom') localStorage.voiceBg = bg.value
+    localStorage.voiceBubble = showBubble.value
+    localStorage.voiceTail = tail.value
+    localStorage.voiceFormat = options.format
+  })
+}
+function onTailChange(e: Event) {
+  const input = e.target as HTMLInputElement
+  tail.value = normalizeTail(input.valueAsNumber, tail.value)
+  input.value = String(tail.value)
+}
 const visual = computed(() => ({
   viewport: viewport.value,
   zoom: zoom.value,
@@ -168,7 +144,7 @@ function reset() {
 }
 reset()
 watch(preset, (a, b) => {
-  localStorage.voiceFrame = a
+  if (!info.smoke) localStorage.voiceFrame = a
   if (a === 4 || b === 4) {
     showBubble.value = a !== 4
     reset()
@@ -180,8 +156,17 @@ watch(options, () => {
   localStorage.hardware = options.hardware
   localStorage.mp4Fast = options.fast
 })
+let visualFrame = 0
 watch([visual, engine], () => {
-  if (!busy.value) void engine.value?.setVisualState(visual.value).catch(fail)
+  if (visualFrame || busy.value || picking.value) return
+  visualFrame = requestAnimationFrame(() => {
+    visualFrame = 0
+    if (!busy.value && !picking.value) void engine.value?.setVisualState(visual.value).catch(fail)
+  })
+})
+watch(volume, value => {
+  audio.volume = value
+  if (value > 0) muted.value = false
 })
 watch(dark, () => (localStorage.theme = dark.value ? 'dark' : 'light'))
 watch(muted, () => (audio.muted = muted.value))
@@ -192,8 +177,7 @@ watch(total, () => {
   }
 })
 let selection = 0
-const list = ref<HTMLDivElement>(),
-  entries = ref<HTMLDivElement>()
+const entries = ref<HTMLDivElement>()
 async function select(e: VoiceEntry, auto = true, costume = '') {
   if (lock.value) return
   if (!costume) bubble.value = e.serif
@@ -214,6 +198,10 @@ function skip(sign: number) {
   if (items?.length)
     void select(items[(items.findIndex((e) => e.id === entry.value?.id) + sign + items.length) % items.length])
 }
+function matches(e: VoiceEntry) {
+  const query = q.value.trim().toLowerCase()
+  return !!query && (e.speakerLabel + e.serif + e.voice + e.id).toLowerCase().includes(query)
+}
 async function choose(g: VoiceGroup, auto = true, id?: number) {
   if (lock.value) return
   const revision = ++selection
@@ -221,10 +209,9 @@ async function choose(g: VoiceGroup, auto = true, id?: number) {
   group.value = g
   entry.value = undefined
   cached.value = new Set()
-  const query = q.value.toLowerCase().trim()
   const e =
     g.entries.find((e) => e.id === id) ||
-    g.entries.find((e) => query && (e.speakerLabel + e.serif + e.voice + e.id).toLowerCase().includes(query)) ||
+    g.entries.find(matches) ||
     g.entries[0]
   const ids = call<number[]>('cache', { groupKey: g.key }).catch(() => [])
   if (e) await select(e, auto)
@@ -272,53 +259,51 @@ watch(item, (p) => {
     localStorage.voiceId = p.entry.id
   }
 })
-function changeTab(key: typeof tab.value) {
-  tab.value = key
-  q.value = ''
-  if (list.value) list.value.scrollTop = 0
-}
-async function save() {
-  try {
-    const c = { ...draft.value, outputDir: draft.value.outputDir.trim() || info.defaultOutputDir }
-    await invoke('save_config', { cfg: c })
-    cfg.value = c
-    settings.value = false
-    const cat = await call<CatalogData>('catalog')
-    if (data.value) data.value = { ...data.value, status: cat.status }
-    tell('设置已保存')
-  } catch (e) {
-    fail(e)
-  }
-}
-function restartWithUpdate() {
-  stop()
-  void installUpdate()
-}
 function openSettings() {
-  draft.value = { ...cfg.value }
+  showSources.value = false
   settings.value = true
 }
-async function choosePath(key: keyof Config) {
-  const r = await pick(key === 'ffmpegPath' ? 'exe' : 'dir', '选择路径')
-  if (r.path) draft.value[key] = r.path
+function openSources() {
+  showSources.value = true
+  settings.value = true
+}
+async function saved(c: Config) {
+  cfg.value = c
+  tell('设置已保存')
+  try {
+    const cat = await call<CatalogData>('catalog')
+    if (data.value) data.value = { ...data.value, status: cat.status }
+  } catch (e) { fail(e) }
+}
+function cleared() {
+  selection++
+  clear()
+  cached.value.clear()
 }
 async function background(id: BackgroundPreset) {
-  if (id === 'custom') {
+  if (id !== 'custom') {
+    bg.value = id
+    return
+  }
+  picking.value = true
+  try {
     const r = await pick('image', '选择背景图片')
     if (!r.dataUrl) return
+    const stage = await player.ensureStage()
+    // Commit the selection only once its texture has decoded successfully.
+    await stage.setVisualState({ ...visual.value, bgPreset: id, customBgDataUrl: r.dataUrl })
     custom.value = r.dataUrl
-  }
-  bg.value = id
+    customHash.value = r.hash
+    bg.value = id
+  } catch (err) {
+    await engine.value?.setVisualState(visual.value).catch(fail)
+    fail(err)
+  } finally { picking.value = false }
 }
 function scale(d: number) {
   zoom.value = Math.min(3, Math.max(0.3, Math.round((zoom.value + d) * 100) / 100))
 }
 let drag: { id: number; x: number; y: number } | undefined
-let controller: AbortController | undefined
-function cancelJob() {
-  cancel.value = true
-  controller?.abort()
-}
 function grab(e: PointerEvent) {
   if (!item.value || lock.value) return
   ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
@@ -332,92 +317,16 @@ function move(e: PointerEvent) {
   drag.x = e.clientX
   drag.y = e.clientY
 }
-const checkpoint = shallowRef(info.checkpoint)
-const resumeAt = computed(() => resumeIndex(checkpoint.value, group.value, cfg.value.outputDir,
-  options.format, data.value?.status.dataVersion || ''))
-async function saveProgress(next: Checkpoint | null) {
-  await call('checkpoint', { checkpoint: next })
-  checkpoint.value = next
-}
-async function job(kind: 'cache' | 'one' | 'all' | 'text', start = 0) {
-  const g = group.value,
-    stage = engine.value,
-    original = item.value
-  if (!g || lock.value || loading.value) return
-  const exportVideo = kind === 'one' || kind === 'all'
-  if (exportVideo && (!stage || !original)) return
-  right.value = true
-  cancel.value = false
-  controller = new AbortController()
-  progress.value = start / Math.max(1, g.entries.length)
-  busy.value = '准备中'
-  const out = kind === 'one' ? cfg.value.outputDir : join(cfg.value.outputDir, g.key)
-  const batch = kind === 'all' ? {
-    key: g.key, directory: cfg.value.outputDir, format: options.format,
-    version: data.value?.status.dataVersion || '', ids: g.entries.map(e => e.id),
-  } : undefined
-  let done = start
-  if (exportVideo) stop()
+const { job, cancelJob, progress, cancel, resumeAt, changes, needsImage, resumeLabel, detail, failures, temporary } =
+  useExportJob({ info, player, group, data, cfg, cached, lock, right, busy, visual, customHash, options, tell })
+async function copyFailures() {
   try {
-    if (batch && !start) await saveProgress({ ...batch, next: 0 })
-    if (kind === 'text' || (kind === 'all' && !start)) await call('text', { groupKey: g.key, outputDir: out })
-    if (kind === 'text') {
-      tell('已保存台词文本和 JSON')
-      return
-    }
-    const queue = kind === 'one' ? [original!.entry] : g.entries
-    for (let i = start; i < queue.length; i++) {
-      const e = queue[i]
-      if (cancel.value) break
-      busy.value = `${exportVideo ? '导出' : '缓存'} ${i + 1} / ${queue.length} · ${e.characterName}`
-      const p = kind === 'one' ? original! : await prepare(e.id)
-      if (p.motionWarning) {
-        if (kind !== 'one') cached.value.delete(e.id)
-        throw Error(p.motionWarning)
-      }
-      if (kind !== 'one') cached.value.add(e.id)
-      if (cancel.value) break
-      if (exportVideo) {
-        if (kind === 'all') await stage!.loadEntry(p)
-        if (cancel.value) break
-        const file = `${e.id}_${e.characterName.replace(/[<>:"/\\|?*]/g, '_')}.${ext(options.format)}`
-        await render(
-          stage!,
-          p,
-          { ...visual.value, bubbleText: kind === 'one' ? bubble.value : e.serif },
-          { ...options, tail: tail.value },
-          join(out, file),
-          () => cancel.value,
-          (f) => (progress.value = (i + f) / queue.length),
-          controller.signal,
-        )
-      }
-      done++
-      // Advance only after FFmpeg has closed and the final rename succeeded.
-      if (batch) await saveProgress(done === queue.length ? null : { ...batch, next: done })
-      progress.value = done / queue.length
-    }
-    tell(`${cancel.value ? '已停止' : exportVideo ? '导出完成' : '缓存完成'} · ${done}/${queue.length}`)
-    return done
-  } catch (e) {
-    if (cancel.value) tell(batch ? `已取消，已完成 ${done}/${g.entries.length} 条` : '已取消')
-    else fail(`${busy.value} · ${e}`)
-  } finally {
-    try {
-      if (exportVideo && stage && original) {
-        if (kind === 'all') await stage.loadEntry(original)
-        await stage.setVisualState(visual.value)
-        await stage.seekTo(time.value)
-      }
-    } catch (e) {
-      fail(e)
-    }
-    controller = undefined
-    busy.value = ''
-  }
+    await navigator.clipboard.writeText(failures.value.join('\n'))
+    tell('已复制失败清单')
+  } catch { fail('请选中失败清单，按 Ctrl+C 复制') }
 }
 function key(e: KeyboardEvent) {
-  if (installing.value) return
+  if (installing.value || working.value || e.ctrlKey || e.altKey || e.metaKey) return
   if (e.key === 'Escape') {
     settings.value = false
     return
@@ -426,10 +335,17 @@ function key(e: KeyboardEvent) {
     settings.value ||
     lock.value ||
     loading.value ||
-    !item.value ||
     (e.target as HTMLElement).matches('textarea,input,select,button:focus-visible')
   )
     return
+  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+    e.preventDefault()
+    skip(e.key === 'ArrowUp' ? -1 : 1)
+    return
+  }
+  if (!e.repeat && e.code === 'KeyM') muted.value = !muted.value
+  if (!e.repeat && e.code === 'KeyL') loop.value = !loop.value
+  if (!item.value) return
   if (e.code === 'Space') {
     e.preventDefault()
     void toggle()
@@ -449,6 +365,7 @@ onMounted(async () => {
     if (!cfg.value.outputDir) cfg.value.outputDir = info.defaultOutputDir
     await refresh(info.smokeImport ? 'import' : undefined)
     await nextTick()
+    if (!info.smoke && data.value) void call('initialized').catch(fail)
     if (info.smoke) {
       if (!data.value) throw Error(notice.value)
       await (
@@ -477,6 +394,7 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   cancelJob()
+  cancelAnimationFrame(visualFrame)
   window.removeEventListener('keydown', key)
   clearTimeout(timer)
 })
@@ -486,8 +404,9 @@ onBeforeUnmount(() => {
     <header>
       <img class="mark" src="../build/icon.png" alt="" draggable="false" />
       <strong class="brand">Allegro <b>Voice</b></strong
-      ><small class="version">{{ info.shellVersion }}{{ info.softwareRendering ? ' · WARP' : '' }}</small>
+      ><small class="version" :title="info.softwareRendering ? 'WARP 通过 CPU 渲染舞台' : ''">{{ info.shellVersion }}{{ info.softwareRendering ? ' · 软件渲染' : '' }}</small>
       <span class="spacer" />
+      <button title="数据来源" :disabled="lock" @click="openSources"><Database />数据来源</button>
       <div class="switch source-switch" role="group" aria-label="数据源">
         <button
           class="source"
@@ -500,7 +419,7 @@ onBeforeUnmount(() => {
           class="source"
           :aria-pressed="data?.status.mode === 'local'"
           :disabled="lock"
-          @click="cfg.localServerDir ? refresh('local') : openSettings()"
+          @click="cfg.localServerDir ? refresh('local') : openSources()"
         >
           本地快照
         </button>
@@ -515,64 +434,8 @@ onBeforeUnmount(() => {
       </button>
     </header>
     <div class="workspace">
-      <aside v-show="left" class="library">
-        <div class="line">
-          <LibraryBig />
-          <h2>语音库</h2>
-          <span class="spacer" /><button title="只看收藏" :class="{ on: favOnly }" @click="favOnly = !favOnly">
-            <Heart :fill="favOnly ? 'currentColor' : 'none'" />
-          </button>
-        </div>
-        <label class="search"
-          ><Search /><input v-model.trim="q" placeholder="搜索角色、台词或编号" /><button
-            v-if="q"
-            @click="q = ''"
-            title="清除搜索"
-          >
-            <X /></button
-        ></label>
-        <div class="switch">
-          <button :aria-pressed="tab === 'birthdayGroups'" @click="changeTab('birthdayGroups')">
-            生日 / 纪念</button
-          ><button :aria-pressed="tab === 'otherGroups'" @click="changeTab('otherGroups')">
-            日常 / 季节
-          </button>
-        </div>
-        <div ref="list" class="groups scroll">
-          <div
-            v-for="g in groups"
-            :key="g.key"
-            v-memo="[g, g.key === group?.key, favorites.has(g.key), lock]"
-            :style="{ '--tint': g.accentColor }"
-            :class="['group', { selected: g.key === group?.key }]"
-          >
-            <button :disabled="lock" @click="choose(g)" :title="g.title">
-              <span class="disc"><Music2 /></span
-              ><span class="grouptext"
-                ><b>{{ g.title }}</b
-                ><small>{{ g.entries.length }} 条语音</small></span
-              >
-            </button>
-            <button :class="{ saved: favorites.has(g.key) }" title="收藏分组" @click="star(g)">
-              <Heart :fill="favorites.has(g.key) ? 'currentColor' : 'none'" />
-            </button>
-          </div>
-          <p v-if="!groups.length" class="hint">
-            {{
-              syncing
-                ? '正在读取语音库…'
-                : !data?.status.ready
-                  ? '同步数据后，语音会按分组显示在这里。'
-                  : favOnly
-                    ? '暂无匹配的收藏'
-                    : '没有匹配的语音'
-            }}
-          </p>
-        </div>
-        <footer>
-          {{ groups.length }} 个分组 <span class="spacer" />{{ data?.status.dataVersion || '尚未同步' }}
-        </footer>
-      </aside>
+      <LibrarySidebar v-show="left" v-model:q="q" v-model:tab="tab" v-model:fav-only="favOnly"
+        :data="data" :group="group" :lock="lock" :syncing="syncing" @choose="choose" />
       <main>
         <div class="bar">
           <button :class="{ on: left }" title="语音库" @click="left = !left"><PanelLeft /></button
@@ -585,9 +448,14 @@ onBeforeUnmount(() => {
               {{ Math.round(zoom * 100) }}%</button
             ><button :disabled="lock" title="放大" @click="scale(0.05)"><Plus /></button>
           </div>
-          <button :title="muted ? '恢复声音' : '静音'" @click="muted = !muted">
-            <VolumeX v-if="muted" /><Volume2 v-else /></button
-          ><span class="rule" /><button
+          <div class="volume">
+            <button :title="muted ? '恢复声音 (M)' : '静音 (M)'" @click="muted = !muted">
+              <VolumeX v-if="muted || !volume" /><Volume2 v-else />
+            </button>
+            <label>试听音量 {{ Math.round(volume * 100) }}%
+              <input v-model.number="volume" type="range" min="0" max="1" step="0.01" />
+            </label>
+          </div><span class="rule" /><button
             :class="{ on: right }"
             title="画面与导出"
             :disabled="!!busy"
@@ -677,8 +545,8 @@ onBeforeUnmount(() => {
             <button
               v-for="(e, i) in group?.entries"
               :key="e.id"
-              v-memo="[e, i, entry?.id === e.id, playing && e.id === entry?.id, cached.has(e.id), lock]"
-              :class="['take', { selected: entry?.id === e.id }]"
+              v-memo="[e, i, entry?.id === e.id, playing && e.id === entry?.id, cached.has(e.id), lock, q]"
+              :class="['take', { selected: entry?.id === e.id, match: matches(e) }]"
               :disabled="lock"
               :title="e.serif"
               @click="select(e)"
@@ -696,61 +564,9 @@ onBeforeUnmount(() => {
       </main>
       <aside v-show="right" class="controls">
         <div class="scroll">
-          <fieldset :disabled="lock">
-            <div class="line">
-              <SlidersHorizontal />
-              <h2>画面</h2>
-              <span class="spacer" /><button title="重置构图" @click="reset"><RotateCcw /></button>
-            </div>
-            <label
-              >画幅<select v-model="preset">
-                <option v-for="(f, i) in frames" :key="i" :value="i">{{ f.name }}</option>
-              </select></label
-            >
-            <label
-              >服装<select
-                :value="item?.modelBundle || entry?.modelBundleName"
-                :disabled="!entry || loading"
-                @change="entry && select(entry, false, ($event.target as HTMLSelectElement).value)"
-              >
-                <option :value="entry?.modelBundleName">默认服装</option>
-                <option
-                  v-for="c in costumes.filter((c) => c.bundleName !== entry?.modelBundleName)"
-                  :key="c.bundleName"
-                  :value="c.bundleName"
-                >
-                  {{ c.label }}
-                </option>
-              </select></label
-            >
-            <div class="label">背景</div>
-            <div class="swatches">
-              <button
-                v-for="[id, label] in backgrounds"
-                :key="id"
-                :class="{ active: bg === id }"
-                @click="background(id)"
-              >
-                <ImagePlus v-if="id === 'custom'" /><i v-else :class="id" />{{ label }}
-              </button>
-            </div>
-            <label class="check"
-              ><input type="checkbox" v-model="showBubble" />显示对话气泡 <span class="spacer" /><button
-                title="恢复原文"
-                :disabled="!entry"
-                @click="bubble = entry?.serif || ''"
-              >
-                <RotateCcw /></button
-            ></label>
-            <textarea
-              v-if="showBubble"
-              v-model="bubble"
-              :disabled="!entry"
-              aria-label="编辑台词"
-              placeholder="在这里编辑当前台词"
-              rows="3"
-            />
-          </fieldset>
+          <StageControls v-model:preset="preset" v-model:show-bubble="showBubble" v-model:bubble="bubble"
+            :lock="lock" :entry="entry" :item="item" :loading="loading" :costumes="costumes" :bg="bg"
+            @reset="reset" @background="background" @costume="entry && select(entry, false, $event)" />
           <fieldset :disabled="lock">
             <div class="line">
               <Clapperboard />
@@ -786,7 +602,7 @@ onBeforeUnmount(() => {
                 max="60"
                 step="0.5"
                 :value="tail"
-                @change="tail = Math.max(0, Math.min(60, Number(($event.target as HTMLInputElement).value)))"
+                @change="onTailChange"
               />
               秒</label
             >
@@ -808,12 +624,21 @@ onBeforeUnmount(() => {
               <span class="truncate">{{ cfg.outputDir }}</span><ChevronDown />
             </button>
           </fieldset>
+          <section v-if="failures.length || temporary" class="report">
+            <small v-if="temporary">{{ temporary }}</small>
+            <template v-if="failures.length">
+              <strong>失败清单 · {{ failures.length }} 条</strong>
+              <textarea readonly aria-label="失败清单" rows="4" :value="failures.join('\n')" @focus="($event.target as HTMLTextAreaElement).select()" />
+              <button class="border" @click="copyFailures">复制清单</button>
+            </template>
+          </section>
         </div>
         <div class="actions" :class="{ working: !!busy }">
           <template v-if="busy"
             ><progress :value="progress" max="1" /><span class="truncate"
               >{{ busy }} · {{ Math.round(progress * 100) }}%</span
-            ><button class="border" @click="cancelJob" :disabled="cancel">
+            ><small v-if="detail">{{ detail }}</small>
+            <button class="border" @click="cancelJob" :disabled="cancel">
               <Square />{{ cancel ? '正在停止…' : '取消任务' }}
             </button></template
           >
@@ -830,82 +655,22 @@ onBeforeUnmount(() => {
             ><RefreshCw />重试原动作</button>
             <button v-else class="primary" :disabled="!item || lock || loading" @click="job('one')">
               <Download />导出当前语音</button
-            ><button class="border" :disabled="!item || lock || loading" @click="job('all')">
+            ><button class="border" :disabled="!group || lock || loading" @click="job('all')">
               导出整组
             </button>
-            <button v-if="resumeAt" class="border resume" :disabled="!item || lock || loading"
-              title="保留之前的条目，后续使用当前画面和视频设置。请先核对输出目录。"
-              @click="job('all', resumeAt)">按当前设置从第 {{ resumeAt + 1 }} 条继续</button>
+            <template v-if="resumeAt">
+              <small v-if="changes.length" class="difference">与上次不同 · {{ changes.join('、') }}</small>
+              <small v-if="needsImage">请重新选择上次使用的自定义图片。</small>
+              <button class="border resume" :disabled="lock || loading || needsImage" @click="job('all', resumeAt)">
+                {{ resumeLabel }}
+              </button>
+            </template>
           </template>
         </div>
       </aside>
     </div>
-    <div v-if="settings" class="overlay" @click.self="!installing && (settings = false)">
-      <section role="dialog" aria-label="设置与更新" aria-modal="true" class="dialog">
-        <div class="line">
-          <Settings2 />
-          <h2>设置与更新</h2>
-          <span class="spacer" /><button title="关闭" :disabled="installing" @click="settings = false">
-            <X />
-          </button>
-        </div>
-        <label
-          v-for="(label, k) in {
-            outputDir: '导出目录',
-            ffmpegPath: 'FFmpeg 程序',
-            localServerDir: '本地快照目录',
-          }"
-          :key="k"
-          >{{ label
-          }}<span class="line"
-            ><input
-              :disabled="installing"
-              v-model.trim="draft[k]"
-              :placeholder="k === 'ffmpegPath' ? '自动查找系统 FFmpeg' : '选择文件夹'" /><button
-              :disabled="installing"
-              @click="choosePath(k)"
-              :title="label"
-            >
-              <FolderOpen /></button></span
-        ></label>
-        <section class="updates">
-          <div class="line">
-            <div>
-              <strong>应用更新</strong><br /><small>Studio {{ info.shellVersion }}</small>
-            </div>
-            <span class="spacer" />
-            <button class="border" :disabled="checking || installing" @click="checkUpdate">
-              <RefreshCw :class="{ spin: checking }" />{{ checking ? '检查中…' : '检查更新' }}
-            </button>
-          </div>
-          <label class="auto-check"
-            ><input type="checkbox" v-model="automatic" :disabled="installing" />启动时检查 GitHub 上的 Studio
-            更新</label
-          >
-          <template v-if="release">
-            <strong>发现 {{ release.version }} · {{ (release.size / 1048576).toFixed(1) }} MiB</strong>
-            <p v-if="release.notes" class="release-notes">{{ release.notes }}</p>
-            <small v-if="settingsChanged">请先保存设置，再打开此窗口安装更新。</small>
-            <small v-else>将保留旧版程序备份。重启会丢失未导出的编辑，请先导出作品。</small>
-            <button
-              class="primary"
-              :disabled="lock || checking || loading || settingsChanged"
-              @click="restartWithUpdate"
-            >
-              <Download />{{ installing ? '正在更新…' : '下载更新并重启' }}
-            </button>
-          </template>
-          <p v-if="updateMessage" role="status">{{ updateMessage }}</p>
-        </section>
-        <div class="line">
-          <button @click="invoke('open_dir', { path: info.cacheDir }).catch(fail)">
-            <FolderOpen />打开缓存目录</button
-          ><span class="spacer" /><button class="primary" :disabled="installing" @click="save">
-            <Check />保存设置
-          </button>
-        </div>
-      </section>
-    </div>
+    <SettingsDialog v-if="settings" :sources-first="showSources" :status="data?.status" v-model:working="working" :cfg="cfg" :info="info" :updates="updates" :loading="loading"
+      @close="settings = false" @saved="saved" @fail="fail" @stop="stop" @cleared="cleared" />
     <div v-if="notice" :class="['toast', { error }]" role="status">
       {{ notice }}<button title="关闭提示" @click="notice = ''"><X /></button>
     </div>

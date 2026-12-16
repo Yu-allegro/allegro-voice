@@ -1,0 +1,20 @@
+[
+  {"name":"Allegro Voice Studio","role":"Y.M.Z · Yu-allegro","license":"MIT","url":"https://github.com/Yu-allegro/allegro-voice","section":"项目"},
+  {"name":"Project SEKAI","role":"语音、角色、模型、动作和界面素材 · SEGA / Colorful Palette / Crypton Future Media","license":"原权利方所有","url":"https://pjsekai.sega.jp/","section":"数据与素材"},
+  {"name":"MoeSekai","role":"日服主数据、版本信息及资源镜像 · StarMoe-org","license":"数据来源","url":"https://github.com/StarMoe-org/moesekai-masterdata-jp","section":"数据与素材"},
+  {"name":"Haruki Sekai Master","role":"日服主数据 · Team-Haruki / MejiroRina","license":"MIT","url":"https://github.com/Team-Haruki/haruki-sekai-master","section":"数据与素材"},
+  {"name":"Sekai Master DB","role":"日服主数据 · kotori8823","license":"数据来源","url":"https://github.com/kotori8823/sekai-master-db","section":"数据与素材"},
+  {"name":"FOT-RodinNTLGPro-DB","role":"对话气泡字体 · Fontworks","license":"专有字体","url":"","section":"数据与素材"},
+  {"name":"Live2D Cubism Core","role":"角色模型运行时 · Live2D Inc.","license":"专有许可","url":"https://www.live2d.com/eula/live2d-proprietary-software-license-agreement_en.html","section":"舞台与音频"},
+  {"name":"PixiJS","role":"舞台、气泡和背景渲染 · 含 @pixi/unsafe-eval","license":"MIT","url":"https://github.com/pixijs/pixijs","section":"舞台与音频"},
+  {"name":"pixi-live2d-display-mulmotion","role":"Live2D 模型与多动作播放 · Sekai-World","license":"MIT","url":"https://github.com/Sekai-World/pixi-live2d-display","section":"舞台与音频"},
+  {"name":"unity-rs-core","role":"读取游戏资源包和动作数据","license":"MIT","url":"https://github.com/seiunx-dev/unity-rs","section":"舞台与音频"},
+  {"name":"cridecoder","role":"ACB 语音解码","license":"MIT","url":"https://github.com/seiunx-dev/cridecoder","section":"舞台与音频"},
+  {"name":"hound","role":"读取 WAV 采样点，计算口型和导出时长","license":"Apache-2.0","url":"https://github.com/ruuda/hound","section":"舞台与音频"},
+  {"name":"FFmpeg","role":"视频编码和音画合成 · 用户自行安装，许可取决于构建","license":"LGPL / GPL","url":"https://ffmpeg.org/legal.html","section":"舞台与音频"},
+  {"name":"Tauri","role":"Windows 桌面应用框架","license":"MIT / Apache-2.0","url":"https://github.com/tauri-apps/tauri","section":"界面与工具"},
+  {"name":"Vue","role":"界面与交互","license":"MIT","url":"https://github.com/vuejs/core","section":"界面与工具"},
+  {"name":"Lucide","role":"界面图标 · 含 Feather 图标","license":"ISC / MIT","url":"https://github.com/lucide-icons/lucide","section":"界面与工具"},
+  {"name":"rfd","role":"系统文件选择窗口","license":"MIT","url":"https://github.com/PolyMeilex/rfd","section":"界面与工具"},
+  {"name":"adm-zip","role":"构建时生成 Windows 压缩包","license":"MIT","url":"https://github.com/cthackers/adm-zip","section":"界面与工具"}
+]

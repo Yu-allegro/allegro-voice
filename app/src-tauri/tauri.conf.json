@@ -4,6 +4,9 @@
   "build": { "frontendDist": "../dist-studio" },
   "app": {
     "withGlobalTauri": true,
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost http://voice.localhost https://voice.localhost blob: data:; img-src 'self' http://voice.localhost https://voice.localhost blob: data:; media-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-src 'none'"
+    },
     "windows": [{
       "title": "Allegro Voice Studio",
       "width": 1440, "height": 920, "minWidth": 1040, "minHeight": 700,

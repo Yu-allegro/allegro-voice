@@ -24,12 +24,16 @@ jobs:
           node-version: '24'
           cache: 'npm'
           cache-dependency-path: 'app/package-lock.json'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri -> target
       - run: npm --prefix app ci
-      - run: npm --prefix app test
+      - run: npm run verify
+      - run: cargo clippy --locked --release --manifest-path app/src-tauri/Cargo.toml -- -D warnings
       - name: Build and verify Studio release artifacts
         shell: pwsh
         run: |
-          npm run build:win
+          node scripts/build-preview.mjs
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $version = $env:GITHUB_REF_NAME.Substring(1)
@@ -38,7 +42,6 @@ jobs:
             }
             "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
           }
-          cargo test --locked --release --manifest-path app/src-tauri/Cargo.toml
       - uses: softprops/action-gh-release@v2
         if: github.ref_type == 'tag'
         with:

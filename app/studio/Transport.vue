@@ -33,11 +33,11 @@ function clock(t: number) {
 </script>
 <template>
   <div class="transport">
-    <button title="上一条" :disabled="disabled" @click="emit('skip', -1)"><SkipBack /></button>
+    <button title="上一条 (↑)" :disabled="disabled" @click="emit('skip', -1)"><SkipBack /></button>
     <button class="round play" title="播放或暂停（空格）" :disabled="disabled" @click="emit('toggle')">
       <Pause v-if="playing" /><Play v-else />
     </button>
-    <button title="下一条" :disabled="disabled" @click="emit('skip', 1)"><SkipForward /></button>
+    <button title="下一条 (↓)" :disabled="disabled" @click="emit('skip', 1)"><SkipForward /></button>
     <time>{{ clock(time) }}</time>
     <div class="wave" :style="{ '--position': (time / total) * 100 + '%' }">
       <i
@@ -66,7 +66,7 @@ function clock(t: number) {
     <time>{{ clock(total) }}</time><button
       :class="{ on: loop }"
       :aria-pressed="loop"
-      title="单条循环"
+      title="单条循环 (L)"
       @click="emit('loop')"
     >
       <Repeat2 />

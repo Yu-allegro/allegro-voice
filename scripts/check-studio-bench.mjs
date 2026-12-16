@@ -36,4 +36,20 @@ for (const [i, name] of ['first', 'repeat', 'uhd', 'binary'].entries()) {
 }
 if (report.softwareRendering) assert.equal(hashes.size, 1, 'Decoded ProRes frames changed')
 console.table(report.results)
+for (const [i, width] of [1920, 3840].entries()) {
+  const result = report.mp4[i]
+  assert.equal(result.width, width)
+  const { streams: [video, audio] } = JSON.parse(execFileSync('ffprobe', [
+    '-v', 'error', '-show_streams', '-of', 'json', join(root, 'exports', width + '.mp4'),
+  ]))
+  assert.equal(video.width, width)
+  assert.equal(video.height, width * 9 / 16)
+  assert.equal(+video.nb_frames, 60)
+  assert.equal(video.avg_frame_rate, '60/1')
+  assert.equal(video.codec_name, 'h264')
+  assert.equal(video.color_space, 'bt709')
+  assert.equal(video.color_range, 'tv')
+  assert.equal(+audio.duration, 1)
+}
+console.table(report.mp4)
 console.log({ readyMs: report.readyMs, seekMs: report.seekMs, decodedHashes: [...hashes] })
