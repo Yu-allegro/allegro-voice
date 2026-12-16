@@ -1,57 +1,100 @@
 # Allegro Voice Studio
 
-A Windows x64 desktop player and offline recorder for Project SEKAI Live2D voice lines.
+在 Windows 上试听《Project SEKAI》角色语音，预览 Live2D 动作与口型，单条或整组导出视频和台词。
 
-`by Y.M.Z` ([Yu-allegro](https://github.com/Yu-allegro)) · `MIT`
+[下载最新正式版](https://github.com/Yu-allegro/allegro-voice/releases/latest) · [使用与验收说明](app/src-tauri/验收说明.md) · [第三方声明](THIRD_PARTY_NOTICES.md)
 
-## Getting started
+## 快速开始
 
-Download the Studio 2.x ZIP from [Releases](https://github.com/Yu-allegro/allegro-voice/releases), extract it to a writable folder and launch `AllegroVoice.exe`. Studio requires WebView2. For video export, put FFmpeg on PATH or select it in Settings. See the [acceptance checklist](app/src-tauri/验收说明.md) for first launch, cache import and limitations.
+1. **安装**　使用 Windows x64 和 WebView2。下载 `AllegroVoice-<版本号>-win-x64.zip`，解压到可写目录，双击 `AllegroVoice.exe`。发布页的独立 EXE 供应用内更新使用。
+2. **载入语音库**　首次使用点「同步语音库」。从 1.x 迁移时，先在空库欢迎页点「导入 1.x 资源缓存」。导入会复制资源，保留原文件，旧设置和登录会话不会迁移。
+3. **试听**　搜索角色、台词或编号，点选台词播放，拖动波形跳转。可切换服装和背景，拖动角色、滚轮缩放，或编辑对话气泡。
+4. **导出**　选择画幅、格式和保存目录。导出视频需要 FFmpeg，可在设置中指定 `ffmpeg.exe`，或将其所在目录加入 `PATH`。试听和导出台词无需 FFmpeg。
 
-## Development
+## 导出与中断恢复
 
-Studio is the only maintained version. The Vue 3 frontend, Live2D stage and timeline live in `app/studio`. The Tauri 2 shell and Rust backend live in `app/src-tauri`.
+| 用途 | 选择 |
+| --- | --- |
+| 日常播放、剪辑 | MP4，默认使用 BT.709 有限范围 |
+| 透明背景合成 | WebM 或 MOV（ProRes 4444），自动移除背景 |
+| 批量保存 | 「导出整组」按每条语音的默认服装和原台词生成视频，另存 TXT 和 JSON |
 
-On Windows x64, install the MSVC Rust toolchain, Visual Studio C++ build tools with the Windows SDK, WebView2 and Node.js 22.12+ with npm. From the repository root run
+**成功导出会替换同名文件。** 默认输出目录为系统「视频」下的 `AllegroVoice Studio`。
+
+整组导出中断后，选回原分组、目录和格式，确认之前的文件仍在、导出设置与上次一致，再点「按当前设置从第 … 条继续」。Studio 只保留最近一次进度。数据版本或语音顺序改变后无法继续。点「导出整组」会从第一条重新开始。
+
+## 更新与恢复
+
+- **获取新语音**　点「同步数据」。升级应用不会同步语音库。
+- **升级应用**　打开「设置与更新」→「检查更新」。启动时自动检查默认关闭。正式版只接收更高版本的 2.x 正式版。
+- **恢复旧版**　更新只替换主程序。若新版无法启动，可运行安装目录下 `Studio-backup-*` 中的 `AllegroVoice.exe`。设置和资源保存在 `%LOCALAPPDATA%\com.allegro.voice.studio`。
+
+## 本地开发
+
+本仓库仅维护 Studio 2.x。Vue 3 界面、时间轴和 Live2D 舞台位于 [app/studio](app/studio)，Tauri 2 桌面端和 Rust 后端位于 [app/src-tauri](app/src-tauri)。
+
+在 Windows x64 上安装 Node.js 22.12+、npm、Rust MSVC 工具链、Visual Studio C++ 生成工具、Windows SDK 和 WebView2。以下命令均在仓库根目录执行。
 
 ```powershell
-npm --prefix app ci
-npm run verify
-npm run dev
-npm run build:win
+npm --prefix app ci   # 安装依赖
+npm run verify        # 前端测试、类型检查、构建及 Rust 测试
+npm run dev           # 重建前端并启动桌面应用
+npm run build:win     # 打包到 app/release
 ```
 
-`npm run verify` runs Vitest, type-checks and builds the frontend, then runs the Rust tests. Use `npm run dev` to rebuild and launch the desktop app. Cargo embeds the files from `app/dist-studio`. The Windows build writes the unpacked application, ZIP and updater EXE to `app/release`.
+Tauri 会嵌入 `app/dist-studio`。修改界面后，若直接运行 Cargo，请先执行 `npm run build`。
 
-## Optional checks
+<details>
+<summary>启动、导出与回归测试</summary>
 
-For repeatability checks, launch `AllegroVoice.exe --software-rendering` to request Windows WARP. This uses a separate WebView profile and starts with software encoding selected. Expect slower preview. GPU rasterization can differ by a rounding step even with identical Live2D geometry. Keep the same runtime, assets, settings and FFmpeg version when comparing outputs.
+仅为测试进程设置 `ALLEGRO_PREVIEW_SMOKE_DIR`，指向独立临时目录的绝对路径。启动程序后，查看该目录中的 `report.json` 和导出文件。**切勿使用日常配置目录。**
 
-Studio records the position of the last interrupted group export. Select the same group, directory and format to continue with current settings. Confirm earlier files are present before continuing. The button is hidden if the data version or ordered voice IDs changed. Starting a full group export always starts at the first voice.
+空目录可测试启动。在测试目录的 `data-cache` 中准备语音 7441 或 7348，并将 FFmpeg 和 ffprobe 加入 `PATH`，可测试播放、跳转、台词和三种视频格式。
 
-For a hidden smoke test, set `ALLEGRO_PREVIEW_SMOKE_DIR` to an absolute disposable directory for that process only. The executable writes `report.json` and test exports there. An empty profile tests startup. A prepared `data-cache` with entry 7441 or 7348 and FFmpeg on PATH exercises playback, seeking, transcript export and all three video formats. Add `ALLEGRO_TEST_IMPORT=1` only to test copying the local 1.x resource cache into a fresh test directory. Set `ALLEGRO_TEST_GROUP=1` with a fully cached test group to verify batch MP4 export at 1080p/30 fps. Never use your working profile as the smoke directory.
+每次最多启用一种附加模式。
 
-Use one test mode per run. Keep FFmpeg and ffprobe on PATH.
-
-| Mode | Fixture and checks |
+| 环境变量 | 准备与检查 |
 | --- | --- |
-| `ALLEGRO_TEST_COLOR=1` | Cache entry 7450. Run `node scripts/check-studio-color.mjs <smoke-directory>` to check MP4 tags, frame count and decoded RGB block averages against WebGL. |
-| `ALLEGRO_TEST_BENCH=1` | Cache entry 7441 or 7348. Run `node scripts/check-studio-bench.mjs <smoke-directory>` after export. Measures 60 seeks, repeated 360p renders, a 30-frame 4K60 ProRes clip and the binary fallback. WARP runs also require identical raw and decoded 360p frames. |
-| `ALLEGRO_TEST_STRESS=1` | Fully cache the group containing 7441. Produces 1,000 separate 320×180 ProRes clips of 15 frames each, cycling through the group. Use an empty export directory and allow several minutes. |
+| `ALLEGRO_TEST_IMPORT=1` | 用全新目录测试复制本机 1.x 缓存 |
+| `ALLEGRO_TEST_GROUP=1` | 缓存完整分组，测试 1080p、30 fps 的 MP4 批量导出 |
+| `ALLEGRO_TEST_COLOR=1` | 缓存 7450，导出后运行 `node scripts/check-studio-color.mjs <测试目录>`，检查色彩标签、帧数和 RGB 均值 |
+| `ALLEGRO_TEST_BENCH=1` | 缓存 7441 或 7348，导出后运行 `node scripts/check-studio-bench.mjs <测试目录>`，检查跳转、360p 重复渲染、4K60 ProRes 和二进制回退 |
+| `ALLEGRO_TEST_STRESS=1` | 缓存 7441 所在整组，使用空输出目录生成 1,000 段 320×180、每段 15 帧的 ProRes 视频 |
 
-`readyMs` runs from WebView navigation to a mounted UI and loaded catalog. It excludes process startup and model preparation. `sendMs` includes backpressure from FFmpeg and can overlap rendering. For a cache-only benchmark, set `ALLEGRO_TEST_FIXTURE` to the disposable profile containing 7441–7461 and run `npm run test:rust -- cached_batch -- --ignored --nocapture`.
+`readyMs` 从 WebView 导航计时至界面挂载、语音库载入完成。`sendMs` 包含等待 FFmpeg 的时间，可能与渲染重叠。比较重复渲染结果时，保持运行环境、资源、设置和 FFmpeg 版本一致。可用 `AllegroVoice.exe --software-rendering` 启用 WARP，预览较慢，WebView 配置独立。
 
-For the motion cache regression, point `ALLEGRO_REPAIR_FIXTURE` at a disposable copy of a Studio profile containing entries 7441–7461. Run `cargo test --locked --release --manifest-path app/src-tauri/Cargo.toml repair_motion_fixture -- --ignored --nocapture`. This can fetch missing assets and writes only to that test profile. It checks the original motion and expression for every voice.
+以下两项测试各使用一份含 7441–7461 的临时配置副本。动作回归测试可能联网补齐资源。
 
-### Studio releases and in-app updates
+```powershell
+# ALLEGRO_TEST_FIXTURE 指向缓存基准测试副本
+npm run test:rust -- cached_batch -- --ignored --nocapture
 
-Keep the Studio version in `app/src-tauri/Cargo.toml` and `Cargo.lock`, both package manifests and the npm lockfile consistent with the release tag. A `v2.<minor>.<patch>` tag (optionally with a prerelease suffix) runs the Studio job. The ZIP is for initial installs. The updater needs the separate `AllegroVoice-Studio-<version>-win-x64.exe` asset generated by the same build. Keep this exact name and upload it directly to GitHub Releases. Manual branch runs build and test without publishing.
+# ALLEGRO_REPAIR_FIXTURE 指向动作与表情测试副本
+cargo test --locked --release --manifest-path app/src-tauri/Cargo.toml repair_motion_fixture -- --ignored --nocapture
+```
 
-Studio checks public GitHub releases on request or at startup if opted in. Only newer 2.x versions qualify. Stable clients exclude prereleases. Installation requires confirmation, a writable program directory, and a matching GitHub asset size and SHA-256 digest. This integrity check relies on the repository and GitHub, with no independent publisher signature. Only the executable is replaced. The previous executable stays in a versioned backup folder next to it. If launching the replacement fails, Studio attempts to restore the original. For a later startup failure, run the backup manually.
+</details>
 
-Run `npm --prefix app test` for the theme and update UI logic. The Rust tests cover version selection, integrity checks, rollback and replacing a running copy. To exercise just the live metadata check, run `cargo test --locked --release --manifest-path app/src-tauri/Cargo.toml check_public_release_feed -- --ignored`.
+<details>
+<summary>版本发布与更新校验</summary>
 
-## Notes & License
+同步根目录和 app 下的 `package.json`、`app/package-lock.json`、`app/src-tauri/Cargo.toml` 和 `Cargo.lock` 的版本号。推送 `v2.<minor>.<patch>` 标签触发发布，可带预发布后缀。手动运行分支工作流只构建和测试。
 
-- Made for personal study, preview, and non-commercial creative use. Not affiliated with SEGA, Colorful Palette, Crypton Future Media, or Live2D Inc.
-- Original source code is released under the [MIT License](LICENSE). Third-party SDKs, fonts, and UI assets remain the property of their respective copyright holders — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+同一次构建须向 GitHub Releases 上传两个独立文件，文件名须与下方一致。
+
+- `AllegroVoice-<version>-win-x64.zip`
+- `AllegroVoice-Studio-<version>-win-x64.exe`
+
+用户确认更新后，程序按 GitHub 提供的大小和 SHA-256 校验文件，无独立发布者签名。新进程启动失败时，程序会尝试恢复原文件。可用以下命令检查公开更新源。
+
+```powershell
+cargo test --locked --release --manifest-path app/src-tauri/Cargo.toml check_public_release_feed -- --ignored
+```
+
+</details>
+
+## 授权与声明
+
+作者 Y.M.Z（[Yu-allegro](https://github.com/Yu-allegro)）。原创代码采用 [MIT 许可证](LICENSE)。第三方 SDK、字体和界面素材归各自权利人所有，详见[第三方声明](THIRD_PARTY_NOTICES.md)。
+
+本项目供个人学习、预览和非商业创作使用，与 SEGA、Colorful Palette、Crypton Future Media 及 Live2D Inc. 无隶属关系。
