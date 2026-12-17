@@ -18,7 +18,7 @@ it('streams 1,000 frames in order with two slots and one outstanding pipe write'
     await Promise.resolve()
     expect(new DataView(bytes.buffer).getUint32(0)).toBe(sent++)
     writing = undefined
-  }, () => false, progress)
+  }, () => false, progress, 4)
   expect(sent).toBe(1000)
   expect(progress).toHaveBeenLastCalledWith(1000, 1000)
 })
@@ -29,7 +29,7 @@ it('drains the pending write when cancellation interrupts rendering', async () =
     await Promise.resolve()
     drained = true
   })
-  await streamFrames(slots(), 50, (i) => { stop = i === 1 }, sent, () => stop, vi.fn())
+  await streamFrames(slots(), 50, (i) => { stop = i === 1 }, sent, () => stop, vi.fn(), 4)
   expect(drained).toBe(true)
   expect(sent).toHaveBeenCalledOnce()
 })
@@ -37,7 +37,19 @@ it('drains the pending write when cancellation interrupts rendering', async () =
 it('stops after a failed write and reports no phantom progress', async () => {
   const progress = vi.fn()
   const write = vi.fn(async () => { throw Error('closed') })
-  await expect(streamFrames(slots(), 3, vi.fn(), write, () => false, progress)).rejects.toThrow('closed')
+  await expect(streamFrames(slots(), 3, vi.fn(), write, () => false, progress, 4)).rejects.toThrow('closed')
   expect(write).toHaveBeenCalledOnce()
   expect(progress).not.toHaveBeenCalled()
+})
+
+it('batches small frames in order and never publishes the unused tail', async () => {
+  const frames: number[] = [], counts: number[] = []
+  await streamFrames([new Uint8Array(4), new Uint8Array(4)], 15,
+    (index, target) => { target[0] = index }, async (bytes, n) => {
+      await Promise.resolve()
+      counts.push(n)
+      frames.push(...bytes)
+    }, () => false, vi.fn(), 1)
+  expect(counts).toEqual([4, 4, 4, 3])
+  expect(frames).toEqual(Array.from({ length: 15 }, (_, i) => i))
 })

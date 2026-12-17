@@ -132,6 +132,7 @@ export class VoiceStageEngine {
     async key => { await PIXI.Assets.unload(key).catch(console.error); });
   private motions?: ResourceCache<string>;
   private binary?: Uint8Array;
+  private batchAlpha?: { width: number; height: number; pass: NonNullable<ReturnType<typeof alphaPass>> };
 
   beginBatch() {
     this.motions = new ResourceCache<string>(64, 8 * 1024 * 1024);
@@ -146,8 +147,14 @@ export class VoiceStageEngine {
   }
 
   endBatch() {
+    this.batchAlpha?.pass.close();
+    this.batchAlpha = undefined;
     this.motions = undefined;
     this.binary = undefined;
+    if (!this.destroyed) {
+      this.resizePreview();
+      this.renderFrame();
+    }
   }
 
   private initPromise: Promise<void>;
@@ -485,7 +492,9 @@ export class VoiceStageEngine {
 
   private resizePreview(): void {
     const { width, height } = this.visualState.viewport;
-    if (width < height) this.resizeStage(width, height);
+    // During batch export the canvas already has the requested dimensions.
+    // Do not allocate a 1080p preview between consecutive clips.
+    if (this.motions || width < height) this.resizeStage(width, height);
     else this.resizeStage(STAGE_LOGICAL_WIDTH, STAGE_LOGICAL_HEIGHT);
   }
 
@@ -602,7 +611,17 @@ export class VoiceStageEngine {
         await encodeCanvas(this.app.view as HTMLCanvasElement, opts.codec, totalFrames, draw, isCancelled, onBatch, onProgress, opts.transform);
         return;
       }
-      if (unpremultiplyAlpha) pass = alphaPass(width, height);
+      if (unpremultiplyAlpha) {
+        // The conversion program and texture are independent of the model.
+        // Reuse exactly one context, and only within this export batch.
+        const cached = this.batchAlpha;
+        this.batchAlpha = undefined;
+        if (cached && cached.width === width && cached.height === height) pass = cached.pass;
+        else {
+          cached?.pass.close();
+          pass = alphaPass(width, height);
+        }
+      }
       const pixels = (singleBuf: Uint8Array) => {
         if (pass) {
           if (pass.read(this.app.view as HTMLCanvasElement, singleBuf)) return;
@@ -620,7 +639,7 @@ export class VoiceStageEngine {
         if (opts.timing) opts.timing.read += performance.now() - started;
       };
       if (opts.slots) {
-        await streamFrames(opts.slots, totalFrames, read, onBatch, isCancelled, onProgress);
+        await streamFrames(opts.slots, totalFrames, read, onBatch, isCancelled, onProgress, frameBytes);
         return;
       }
       const length = frameBytes * batchSize;
@@ -638,9 +657,13 @@ export class VoiceStageEngine {
         }
       }
     } finally {
-      pass?.close();
-      this.resizePreview();
-      this.renderFrame();
+      if (pass && this.motions && !isCancelled() && !this.destroyed)
+        this.batchAlpha = { width, height, pass };
+      else pass?.close();
+      if (!this.motions && !this.destroyed) {
+        this.resizePreview();
+        this.renderFrame();
+      }
     }
   }
 

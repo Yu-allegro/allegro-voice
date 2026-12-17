@@ -1,5 +1,13 @@
 # Studio 2.x local verification
 
+## Studio 2.2.1 batch export
+
+With separate copies of the same cached group (7441–7461), the local 2.2.0 release and the 2.2.1 development binary exported 1,000 transparent ProRes 4444 clips each. Both runs used 15 frames per clip at 320 × 180, 30 fps. One serial run per version on the same machine took 315.27 s and 206.93 s respectively. The latter took 104.15 s for the first half and 102.79 s for the second. The earlier 2.2.0 baseline was 284.03 s, so the magnitude of the improvement is machine- and run-dependent.
+
+A separate 42-clip diagnostic compared the instrumented pre-fix build with the final implementation. Mean elapsed time per clip fell from 265.93 to 211.67 ms. Time waiting for frame writes fell from 116.92 to 74.17 ms and finalization from 23.42 to 14.92 ms. Frame writes overlap rendering. Small frames share a slot in groups of up to four. Each 15-frame clip uses four submissions, the last with three frames. Larger frames still use one frame per slot.
+
+The stress checker compared all 15,000 decoded frames. 10,963 matched exactly. Worst per-frame PSNR across the individual Y, U, V and alpha planes was 68.68 dB. All audio samples matched exactly and timestamps and durations passed. See README for the test commands.
+
 ## Studio 2.0.1 optimization check
 
 The original source and the updated Windows package alternated for three runs each on the same machine. Both builds included the added MP4 benchmark in `smoke.ts`. Each run started a fresh process against the same isolated copy of the 7.2.0.11 cache and exported 60 frames of entry 7441 at 60 fps. The timer includes encoder selection, color checks, rendering and finalization. A new process starts with an empty encoder cache.

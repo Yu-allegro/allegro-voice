@@ -140,21 +140,30 @@ export async function test(
     if (!group.entries.every(e => ids.includes(e.id))) throw Error('Incomplete stress fixture')
     const start = performance.now()
     let bytes = 0
+    const samples = []
     engine.beginBatch()
-    for (let i = 0; i < 1000; i++) {
+    for (let i = 0; i < info.stressCount; i++) {
+      const begin = performance.now()
       const entry = await prepare(group.entries[i % group.entries.length].id)
+      const prepared = performance.now()
       await engine.loadEntry(entry)
+      const loaded = performance.now()
       const result = await render(
         engine, entry, { ...visual(), viewport: { width: 320, height: 180 }, showBubble: false },
         { format: 'mov_alpha', fps: 30, tail: 0.5 - entry.lipSync.durationSec, hardware: false },
         join(info.defaultOutputDir, `stress-${i}.mov`), () => false, () => {},
       )
       if (result.frames !== 15 || !result.bytes) throw Error(`Incomplete clip ${i}`)
+      const end = performance.now()
+      samples.push({ id: entry.entry.id, prepare: prepared - begin, audio: entry.audioMs,
+        load: loaded - prepared, setup: end - loaded - result.timing.pipeline,
+        ...result.timing, total: end - begin })
       bytes += result.bytes
-      if ((i + 1) % 100 === 0) results.push({ count: i + 1, ms: performance.now() - start, bytes })
+      if ((i + 1) % 100 === 0 || i + 1 === info.stressCount) results.push({ count: i + 1, ms: performance.now() - start, bytes })
     }
+    const stats = engine.batchStats()
     engine.endBatch()
-    return invoke('smoke_result', { report: { ...report, id, results } })
+    return invoke('smoke_result', { report: { ...report, id, results, samples, stats } })
   }
   if (info.smokeBench) {
     const start = performance.now()

@@ -34,6 +34,8 @@
 | 透明背景合成 | WebM 或 MOV（ProRes 4444），自动移除背景 |
 | 批量保存 | 「导出整组」按每条语音的默认服装和原台词生成视频，另存 TXT 和 JSON |
 
+导出完成后，展开右侧报告可查看每条语音的绘制、传输和写入耗时。部分步骤同时进行，各项耗时不能直接相加。
+
 **成功导出会替换同名文件。** 默认输出目录为系统「视频」下的 `AllegroVoice Studio`。
 
 整组导出遇到单条错误会跳过并保留可复制的失败清单。重新选择相同分组、目录和格式后，确认已导出的文件仍在，点「沿用上次设置」即可补做失败项并继续未完成的条目。画幅、帧率、尾延、气泡、背景和构图等设置有变化时会提示。恢复自定义背景需重新选择同一张图片。旧版进度没有画面参数，续传前请核对当前设置。
@@ -78,7 +80,9 @@ Tauri 会嵌入 `app/dist-studio`。修改界面后，若直接运行 Cargo，�
 | `ALLEGRO_TEST_GROUP=1` | 缓存完整分组，测试 1080p、30 fps 的 MP4 批量导出 |
 | `ALLEGRO_TEST_COLOR=1` | 缓存 7450，导出后运行 `node scripts/check-studio-color.mjs <测试目录>`，检查色彩标签、帧数和 RGB 均值 |
 | `ALLEGRO_TEST_BENCH=1` | 缓存 7441 或 7348，导出后运行 `node scripts/check-studio-bench.mjs <测试目录>`，检查跳转、360p 重复渲染、4K60 ProRes、二进制回退及 1080p60 / 4K60 MP4 |
-| `ALLEGRO_TEST_STRESS=1` | 缓存 7441 所在整组，使用空输出目录生成 1,000 段 320×180、每段 15 帧的 ProRes 视频 |
+| `ALLEGRO_TEST_STRESS=1` | 缓存 7441 所在整组，使用空输出目录生成 1,000 段 320×180、每段 15 帧的 ProRes 视频。可用 `ALLEGRO_TEST_COUNT` 指定 1–1,000 条，默认 1,000 条 |
+
+**新旧版本对照**　分别用同一份样本的独立副本运行两个版本。测试报告中的 `samples` 记录每条语音的分阶段耗时（毫秒），画面传输与绘制可能重叠。使用装有 PyAV 和 NumPy 的 Python 运行 `python scripts/check-studio-stress.py <旧版测试目录> <新版测试目录>`。短测追加 `--count 42` 等实际条数。脚本逐帧检查透明度和亮度、色度（各通道每帧 PSNR 至少 50 dB），并检查帧时间、音频采样值和时长。
 
 `readyMs` 从 WebView 导航计时至界面挂载、语音库载入完成。`sendMs` 包含等待 FFmpeg 的时间，可能与渲染重叠。比较重复渲染结果时，保持运行环境、资源、设置和 FFmpeg 版本一致。可用 `AllegroVoice.exe --software-rendering` 启用 WARP，预览较慢，WebView 配置独立。
 

@@ -1,6 +1,6 @@
 {
   "name": "allegro-voice",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "private": true,
   "description": "Allegro Voice — Project SEKAI Live2D voice player & offline batch video recorder",
   "type": "module",

@@ -5,14 +5,20 @@ use serde_json::{json, Value};
 use std::{
     env, fs,
     io::{Read, Write},
-    os::windows::{io::OwnedHandle, process::CommandExt},
+    os::windows::{
+        io::{AsRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::{
+    Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::Threading::{WaitForSingleObject, CREATE_NO_WINDOW},
+};
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Options {
@@ -74,6 +80,12 @@ fn raw_filter(pixel_format: &str) -> String {
     };
     format!("{flip}scale=in_range=pc:out_range=tv:out_color_matrix=bt709,format={pixel_format},setparams=range=limited:colorspace=bt709:color_primaries=bt709:color_trc=bt709")
 }
+// Keep the large-frame memory ceiling. Amortize WebView round trips for
+// small raw frames using two slots of at most 1 MiB each.
+fn shared_stride(bytes: usize) -> usize {
+    bytes * (1_048_576 / bytes.max(1)).clamp(1, 4)
+}
+
 struct Job {
     child: Child,
     shared: Option<crate::shared::Frames>,
@@ -380,7 +392,8 @@ impl Exports {
             }
             String::from_utf8_lossy(&tail).to_string()
         });
-        let status = json!({"jobId":id,"encoder":codec,"outputPath":out});
+        let status = json!({"jobId":id,"encoder":codec,"outputPath":out,
+            "sharedStride":shared_stride(w * h * 4)});
         let job = Job {
             child,
             shared: None,
@@ -420,10 +433,16 @@ impl Exports {
             "帧顺序错误，请重新导出"
         );
         let shared = j.shared.as_ref().context("未分配共享帧")?;
+        let per_slot = shared_stride(j.frame_bytes) / j.frame_bytes;
+        let count = per_slot.min(j.expected - frame);
         shared
-            .write(j.child.stdin.as_mut().context("编码器已关闭")?, frame)
+            .write(
+                j.child.stdin.as_mut().context("编码器已关闭")?,
+                frame / per_slot,
+                count * j.frame_bytes,
+            )
             .context("FFmpeg 写入失败，请检查磁盘空间和编码器")?;
-        j.frames += 1;
+        j.frames += count;
         Ok(())
     }
     fn push(&self, id: &str, bytes: &[u8], first: usize, count: usize) -> Result<()> {
@@ -457,14 +476,14 @@ impl Exports {
     fn finalize(&self, id: &str, j: &mut Job) -> Result<Value> {
         ensure!(j.frames == j.expected, "帧数不匹配，已放弃写入");
         drop(j.child.stdin.take());
-        let now = Instant::now();
-        let status = loop {
-            if let Some(status) = j.child.try_wait()? {
-                break status;
-            }
-            ensure!(now.elapsed() < Duration::from_secs(300), "编码超时");
-            thread::sleep(Duration::from_millis(20))
-        };
+        // SAFETY: j owns the process handle until wait returns. Cancellation
+        // terminates the process via its job object, which also signals this wait.
+        match unsafe { WaitForSingleObject(j.child.as_raw_handle(), 300_000) } {
+            WAIT_OBJECT_0 => {}
+            WAIT_TIMEOUT => bail!("编码超时"),
+            _ => return Err(std::io::Error::last_os_error().into()),
+        }
+        let status = j.child.wait()?;
         let error = j.log.take().unwrap().join().unwrap_or_default();
         ensure!(
             status.success() && j.tmp.metadata()?.len() > 0,
@@ -510,7 +529,11 @@ pub async fn share_frames(
                     .map_err(|_| anyhow::anyhow!("正在写入视频"))?;
                 let j = lock.as_mut().context("导出任务已结束")?;
                 ensure!(j.frames == 0 && j.shared.is_none(), "已开始传输");
-                j.shared = Some(crate::shared::Frames::post(view, &job_id, j.frame_bytes)?);
+                j.shared = Some(crate::shared::Frames::post(
+                    view,
+                    &job_id,
+                    shared_stride(j.frame_bytes),
+                )?);
                 Ok(())
             })();
             let _ = tx.send(result.map_err(|e| e.to_string()));
@@ -574,6 +597,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shared_slots_are_whole_and_bounded() {
+        for bytes in [
+            1,
+            320 * 180 * 4,
+            512 * 512 * 4,
+            1920 * 1080 * 4,
+            3840 * 2160 * 4,
+        ] {
+            let stride = shared_stride(bytes);
+            assert_eq!(stride % bytes, 0);
+            assert!((1..=4).contains(&(stride / bytes)));
+            assert!(stride <= bytes.max(1_048_576));
+        }
+        assert_eq!(shared_stride(0), 0);
     }
 
     #[test]

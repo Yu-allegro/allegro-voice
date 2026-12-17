@@ -211,7 +211,9 @@ export function useExportJob(ctx: Context) {
         tell(`${busy.value} · ${err}`, true)
       }
     } finally {
+      const stats = batch ? stage?.batchStats() : undefined
       try {
+        if (batch) stage?.endBatch()
         if (video && stage && original) {
           if (batch) await stage.loadEntry(original)
           await stage.setVisualState(visual.value)
@@ -222,11 +224,9 @@ export function useExportJob(ctx: Context) {
         tell(String(e), true)
       }
       if (video) {
-        const stats = batch ? stage?.batchStats() : undefined
         const memory = stats ? '\n动作与表情复用 ' + stats.hits + ' 次，读取 ' + stats.misses + ' 次。' +
           '结束时背景、动作和备用画面缓冲合计约 ' +
           ((stats.backgroundBytes + stats.motionBytes + stats.frameBytes) / 1048576).toFixed(1) + ' 兆字节。' : ''
-        if (batch) stage?.endBatch()
         report.value = (cancel.value ? '已停止' : exportError ? '导出中断' : '本次导出') + ' · 成功 ' + rows.length + ' 条 · 失败 ' +
           (failures.value.length + (exportError && !batch ? 1 : 0)) + ' 条 · 总用时 ' + ms(performance.now() - started) + memory +
           '\n部分步骤同时进行，耗时不能直接相加。\n' + rows.join('\n')

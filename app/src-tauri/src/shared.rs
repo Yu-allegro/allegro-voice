@@ -1,4 +1,4 @@
-//! Two alternating RGBA frames. COM objects stay on the WebView thread.
+//! Two alternating slots of consecutive RGBA frames. COM objects stay on the WebView thread.
 //! The writer owns a separate read-only view until the job is dropped.
 use anyhow::{ensure, Result};
 use std::{io, os::windows::io::AsRawHandle, process::ChildStdin};
@@ -54,20 +54,23 @@ impl Frames {
         }
     }
 
-    pub fn write(&self, pipe: &mut ChildStdin, index: usize) -> io::Result<()> {
+    pub fn write(&self, pipe: &mut ChildStdin, index: usize, len: usize) -> io::Result<()> {
+        if len == 0 || len > self.stride {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let handle = pipe.as_raw_handle();
         let start = (index % 2) * self.stride;
         let mut sent = 0;
         // SAFETY: both slots lie in the live mapping. Keep the pipe, view and
         // OVERLAPPED alive until the OS completes each write, even on cancel.
         unsafe {
-            while sent < self.stride {
+            while sent < len {
                 let mut op = OVERLAPPED::default();
                 let mut n = 0;
                 if WriteFile(
                     handle,
                     self.view.Value.cast::<u8>().add(start + sent),
-                    (self.stride - sent) as u32,
+                    (len - sent) as u32,
                     &mut n,
                     &mut op,
                 ) == 0

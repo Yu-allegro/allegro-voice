@@ -25,6 +25,7 @@ export type Info = AppInfo & {
   smokeColor: boolean
   smokeBench: boolean
   smokeStress: boolean
+  stressCount: number
   checkpoint: Checkpoint | null
 }
 export const call = <T>(op: string, args: object = {}) => invoke<T>('native', { op, args })
@@ -61,7 +62,7 @@ export async function render(
     encodedColor?: VideoColor,
     transform?: (source: HTMLCanvasElement) => HTMLCanvasElement,
   ) => {
-    const { jobId, encoder } = await call<{ jobId: string; encoder: string }>('start', {
+    const { jobId, encoder, sharedStride } = await call<{ jobId: string; encoder: string; sharedStride: number }>('start', {
       width,
       height,
       fps,
@@ -81,7 +82,7 @@ export async function render(
     let frame = 0
     try {
       if (cancelled()) throw Error('已取消导出')
-      if (!codec && !options.binaryOnly) shared = await sharedFrames(jobId, width * height * 4, () => invoke('share_frames', { jobId }))
+      if (!codec && !options.binaryOnly) shared = await sharedFrames(jobId, sharedStride, () => invoke('share_frames', { jobId }))
       await engine.exportFrames({
         timing,
         slots: shared?.slots,

@@ -88,6 +88,7 @@ fn app_info(paths: State<Paths>) -> Value {
         "checkpoint":read_json(&paths.data.join("batch.json")).ok(),
         "defaultOutputDir":paths.output,"cacheDir":paths.data.join("data-cache"),"smoke":paths.smoke, "smokeGroup":paths.smoke_group,
         "smokeBench":paths.smoke && env::var("ALLEGRO_TEST_BENCH").as_deref()==Ok("1"),
+        "stressCount":env::var("ALLEGRO_TEST_COUNT").ok().and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..=1000).contains(n)).unwrap_or(1000),
         "smokeStress":paths.smoke && env::var("ALLEGRO_TEST_STRESS").as_deref()==Ok("1"),
         "smokeColor":paths.smoke && env::var("ALLEGRO_TEST_COLOR").as_deref()==Ok("1"), "smokeImport":paths.smoke && env::var("ALLEGRO_TEST_IMPORT").as_deref()==Ok("1")})
 }

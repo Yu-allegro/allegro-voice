@@ -113,3 +113,35 @@ it.each(['lost', 'cancel', 'error'])('releases the alpha context on %s', async m
   expect(gl.readPixels).toHaveBeenCalledTimes(mode === 'lost' ? 1 : 0)
   expect(close).toHaveBeenCalledOnce()
 })
+
+it('keeps just one alpha pass during a batch and restores preview on completion', async () => {
+  const gl = { drawingBufferWidth: 2, drawingBufferHeight: 1, isContextLost: () => false,
+    NO_ERROR: 0, getError: () => 0, readPixels: vi.fn() }
+  const engine: VoiceStageEngine = Object.assign(Object.create(VoiceStageEngine.prototype), {
+    app: { renderer: { gl }, view: {} }, resizeStage: vi.fn(), resizePreview: vi.fn(),
+    stepAt: vi.fn(), restartMotionsAtZero: vi.fn(), renderFrame: vi.fn(),
+  })
+  const close1 = vi.fn(), close2 = vi.fn(), convert = vi.fn()
+  mockPass.mockClear()
+  mockPass.mockReturnValueOnce({ gl, convert, close: close1 })
+    .mockReturnValueOnce({ gl, convert, close: close2 })
+  const clip = () => engine.exportFrames({
+    width: gl.drawingBufferWidth, height: 1, fps: 30, totalFrames: 2,
+    lipSync: { rms: [], durationSec: 1, fps: 60 }, unpremultiplyAlpha: true,
+    onProgress: vi.fn(), isCancelled: () => false, onBatch: async () => {},
+  })
+  engine.beginBatch()
+  await clip()
+  await clip()
+  expect(mockPass).toHaveBeenCalledOnce()
+  expect(convert).toHaveBeenCalledTimes(4)
+  expect(close1).not.toHaveBeenCalled()
+  expect(engine.renderFrame).not.toHaveBeenCalled()
+  gl.drawingBufferWidth = 4
+  await clip()
+  expect(close1).toHaveBeenCalledOnce()
+  expect(close2).not.toHaveBeenCalled()
+  engine.endBatch()
+  expect(close2).toHaveBeenCalledOnce()
+  expect(engine.renderFrame).toHaveBeenCalledOnce()
+})
