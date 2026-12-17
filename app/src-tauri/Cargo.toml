@@ -22,7 +22,7 @@ semver = "1"
 anyhow = "1"
 regex = "1"
 percent-encoding = "2"
-sha1 = "0.10"
+sha1 = "0.11"
 sha2 = "0.10"
 aes = "0.9"
 cbc = { version="0.2", features=["alloc"] }
