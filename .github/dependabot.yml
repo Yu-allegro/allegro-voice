@@ -5,6 +5,11 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: "pixi.js"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@pixi/*"
+        update-types: ["version-update:semver-major"]
     groups:
       minor-and-patch:
         update-types:
@@ -13,12 +18,20 @@ updates:
 
   - package-ecosystem: cargo
     directory: /app/src-tauri
+    groups:
+      cipher-stack:
+        patterns: ["aes", "cbc", "cipher"]
+      compatible-rust:
+        update-types: ["patch"]
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
 
   - package-ecosystem: github-actions
     directory: /
+    groups:
+      actions:
+        patterns: ["*"]
     schedule:
       interval: weekly
     open-pull-requests-limit: 5

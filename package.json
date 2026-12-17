@@ -9,7 +9,7 @@
     "build": "npm --prefix app run build",
     "test": "npm --prefix app test",
     "test:rust": "cargo test --locked --release --manifest-path app/src-tauri/Cargo.toml",
-    "verify": "npm test && npm run build && npm run test:rust",
+    "verify": "npm --prefix app run lint && npm test && npm run build && npm run test:rust",
     "build:win": "npm run build && node scripts/build-preview.mjs",
     "build:preview": "npm run build:win"
   }
