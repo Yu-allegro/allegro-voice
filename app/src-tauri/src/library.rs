@@ -160,10 +160,10 @@ pub fn unmask_header(bytes: &mut [u8]) {
 }
 
 fn unpack(data: &[u8]) -> Result<Vec<u8>> {
-    use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+    use aes::cipher::{block_padding::Pkcs7, BlockModeDecrypt, KeyIvInit};
     // The same on-disk format as the original backend's pjsk_crypto module.
     let bytes = cbc::Decryptor::<aes::Aes128>::new(FORMAT_KEY.into(), FORMAT_IV.into())
-        .decrypt_padded_vec_mut::<Pkcs7>(data)
+        .decrypt_padded_vec::<Pkcs7>(data)
         .map_err(|_| anyhow::anyhow!("无法读取资源索引"))?;
     Ok(bytes)
 }
@@ -889,7 +889,7 @@ mod tests {
     }
     #[test]
     fn projected_index_preserves_hashes_and_ignores_unrelated_assets() -> Result<()> {
-        use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+        use aes::cipher::{block_padding::Pkcs7, BlockModeEncrypt, KeyIvInit};
         let manifest = json!({"bundles":{
             "live2d/model/test":{"hash":"one","dependencies":["large","list"]},
             "sound/system_live2d/voice/clip":{"hash":"two"},
@@ -898,7 +898,7 @@ mod tests {
         }});
         let data = rmp_serde::to_vec(&manifest)?;
         let packed = cbc::Encryptor::<aes::Aes128>::new(FORMAT_KEY.into(), FORMAT_IV.into())
-            .encrypt_padded_vec_mut::<Pkcs7>(&data);
+            .encrypt_padded_vec::<Pkcs7>(&data);
         let projected = index(&packed)?;
         assert_eq!(projected.len(), 3);
         assert_eq!(projected["live2d/model/test"], "one");
@@ -970,7 +970,7 @@ mod tests {
     }
     #[test]
     fn local_snapshot_is_pinned_and_failure_is_non_destructive() -> Result<()> {
-        use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+        use aes::cipher::{block_padding::Pkcs7, BlockModeEncrypt, KeyIvInit};
         let temp = tempfile::tempdir()?;
         let root = temp.path();
         let local = root.to_str().unwrap();
@@ -984,7 +984,7 @@ mod tests {
             )?;
             let raw = rmp_serde::to_vec(&json!({"systemLive2ds":[{"id":entry,"characterId":1}]}))?;
             let data = cbc::Encryptor::<aes::Aes128>::new(FORMAT_KEY.into(), FORMAT_IV.into())
-                .encrypt_padded_vec_mut::<Pkcs7>(&raw);
+                .encrypt_padded_vec::<Pkcs7>(&raw);
             atomic(&p.join("master.bin"), &data)?;
         }
         atomic(&current, br#"{"id":"a"}"#)?;
