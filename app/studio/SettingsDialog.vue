@@ -156,7 +156,7 @@ async function clean() {
               </button>
             </div>
             <label class="auto-check"
-              ><input type="checkbox" v-model="automatic" :disabled="lock" />启动时检查 GitHub 上的 Studio
+              ><input type="checkbox" v-model="automatic" :disabled="lock" />启动时检查 Studio
               更新</label
             >
             <template v-if="release">

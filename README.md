@@ -108,7 +108,16 @@ cargo test --locked --release --manifest-path app/src-tauri/Cargo.toml repair_mo
 - `AllegroVoice-<version>-win-x64.zip`
 - `AllegroVoice-Studio-<version>-win-x64.exe`
 
-用户确认更新后，程序按 GitHub 提供的大小和 SHA-256 校验文件，无独立发布者签名。新进程启动失败时，程序会尝试恢复原文件。可用以下命令检查公开更新源。
+可选的 CNB 镜像只存放发布产物。首次启用时按以下步骤配置。
+
+1. 在 CNB 创建公开仓库，初始化 README，确保 `main` 分支已有提交。创建仅限此仓库、具有 `repo-release:rw` 权限的访问令牌。
+2. 在 GitHub 仓库 Settings → Secrets and variables → Actions 中，将令牌存为 Secret `CNB_TOKEN`。不要将令牌写入代码或聊天。
+3. 在已登录 GitHub CLI 的维护者电脑上运行一次 `node scripts/cnb-release.mjs setup`。它生成 Ed25519 密钥并通过标准输入写入 GitHub Secret `STUDIO_UPDATE_KEY`。保留这个密钥，换钥后旧客户端将无法验证新清单。
+4. 在同一 Actions 设置页添加 Variable `STUDIO_CNB_REPO`，值为 `组织路径/仓库名`，不含域名。未设置时只发布到 GitHub。
+
+标签构建先发布 GitHub，再向 CNB 同步 EXE、ZIP，最后覆盖 `studio-index` 标签中的 `latest.json`。不要删除该标签。首次发布后，关闭代理并退出 CNB 登录，验证 `https://cnb.cool/<组织路径>/<仓库名>/-/releases/download/studio-index/latest.json` 和对应版本 EXE 均可下载。已有 GitHub 单源客户端可通过原更新渠道或手动下载 ZIP 迁移。
+
+双源客户端优先验证 CNB 清单的 Ed25519 签名。清单不可用或没有新版时再查 GitHub API。下载失败时改用 GitHub，两个下载源共用本次检查确定的大小和 SHA-256。GitHub API 回退沿用原有信任机制。新进程启动失败时，程序会尝试恢复原文件。可用以下命令检查公开更新源。
 
 ```powershell
 cargo test --locked --release --manifest-path app/src-tauri/Cargo.toml check_public_release_feed -- --ignored

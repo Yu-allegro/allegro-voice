@@ -1,6 +1,7 @@
 //! The portable Studio distribution is a single executable. Only consume
 //! versioned assets from this repository, never a URL supplied by the WebView.
 use anyhow::{bail, ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::blocking::Client;
 use semver::Version;
 use serde::Serialize;
@@ -18,6 +19,8 @@ use tauri::{AppHandle, Manager};
 use tempfile::NamedTempFile;
 
 const REPO: &str = "Yu-allegro/allegro-voice";
+const MIRROR: Option<&str> = option_env!("STUDIO_CNB_REPO");
+const KEY: Option<&str> = option_env!("STUDIO_UPDATE_PUBLIC_KEY");
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const MAX_BYTES: u64 = 100 * 1024 * 1024;
 static INSTALLING: AtomicBool = AtomicBool::new(false);
@@ -97,10 +100,13 @@ fn client() -> Result<Client> {
         .timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() < 5
+                && attempt.url().scheme() == "https"
                 && matches!(
                     attempt.url().host_str(),
                     Some(
                         "github.com"
+                            | "cnb.cool"
+                            | "asset.cnb.cool"
                             | "release-assets.githubusercontent.com"
                             | "objects.githubusercontent.com"
                     )
@@ -115,17 +121,56 @@ fn client() -> Result<Client> {
 }
 fn check_status(status: reqwest::StatusCode) -> Result<()> {
     if matches!(status.as_u16(), 403 | 429) {
-        bail!("GitHub 限制了当前请求，请稍后重试，或前往发布页手动下载。");
+        bail!("更新源限制了当前请求，请稍后重试，或前往发布页手动下载。");
     }
-    ensure!(status.is_success(), "GitHub 返回 {status}");
+    ensure!(status.is_success(), "更新源返回 {status}");
     Ok(())
 }
+fn signed_feed(data: &[u8], key: &str) -> Result<Vec<Value>> {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        payload: String,
+        signature: String,
+    }
+    let doc: Envelope = serde_json::from_slice(data)?;
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, STANDARD.decode(key)?)
+        .verify(doc.payload.as_bytes(), &STANDARD.decode(doc.signature)?)
+        .map_err(|_| anyhow::anyhow!("CNB 更新清单签名无效"))?;
+    Ok(serde_json::from_str(&doc.payload)?)
+}
+fn mirror_url(repo: &str, tag: &str, name: &str) -> String {
+    format!("https://cnb.cool/{repo}/-/releases/download/{tag}/{name}")
+}
+fn mirror_latest(client: &Client, repo: &str, key: &str) -> Result<Option<Update>> {
+    let mut data = Vec::new();
+    let response = client
+        .get(mirror_url(repo, "studio-index", "latest.json"))
+        .timeout(Duration::from_secs(6))
+        .send()?;
+    check_status(response.status())?;
+    response.take(8 * 1024 * 1024).read_to_end(&mut data)?;
+    select(&signed_feed(&data, key)?, &Version::parse(CURRENT)?)
+}
 fn latest(client: &Client) -> Result<Option<Update>> {
+    if let (Some(repo), Some(key)) = (MIRROR, KEY) {
+        match mirror_latest(client, repo, key) {
+            Ok(Some(update)) => return Ok(Some(update)),
+            // GitHub can be ahead while the mirror is syncing.
+            Ok(None) => return Ok(github_latest(client).unwrap_or(None)),
+            Err(error) => {
+                return github_latest(client)
+                    .with_context(|| format!("CNB 检查失败 ({error})，GitHub 也无法检查更新"))
+            }
+        }
+    }
+    github_latest(client)
+}
+fn github_latest(client: &Client) -> Result<Option<Update>> {
     let response = client
         .get(format!(
             "https://api.github.com/repos/{REPO}/releases?per_page=100"
         ))
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(8))
         .send()
         .context("无法连接 GitHub，请检查网络")?;
     check_status(response.status())?;
@@ -267,16 +312,22 @@ fn install(version: &str, digest: &str, progress: tauri::ipc::Channel<u64>) -> R
         "https://github.com/{REPO}/releases/download/v{version}/{}",
         filename(version)
     );
-    let response = client.get(url).send().context("下载失败，请检查网络")?;
-    check_status(response.status())?;
-    let file = verified(
-        response,
-        &release,
-        exe.parent().context("找不到应用目录")?,
-        |bytes| {
+    let dir = exe.parent().context("找不到应用目录")?;
+    let download = |url: String| -> Result<NamedTempFile> {
+        let response = client.get(url).send().context("下载失败，请检查网络")?;
+        check_status(response.status())?;
+        verified(response, &release, dir, |bytes| {
             let _ = progress.send(bytes);
-        },
-    )?;
+        })
+    };
+    let file = if let (Some(repo), Some(_)) = (MIRROR, KEY) {
+        download(mirror_url(repo, &format!("v{version}"), &filename(version))).or_else(|_| {
+            let _ = progress.send(0);
+            download(url).context("CNB 和 GitHub 下载均失败")
+        })?
+    } else {
+        download(url)?
+    };
     replace(&exe, file, |path| Command::new(path).spawn().map(|_| ()))
 }
 #[tauri::command]
@@ -353,6 +404,22 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("手动下载"));
+        Ok(())
+    }
+    #[test]
+    fn authenticated_mirror() -> Result<()> {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let pair = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let key = STANDARD.encode(pair.public_key().as_ref());
+        let payload = json!([release("2.3.0")]).to_string();
+        let mut doc = json!({"payload": payload, "signature": STANDARD.encode(pair.sign(payload.as_bytes()).as_ref())});
+        let feed = signed_feed(&serde_json::to_vec(&doc)?, &key)?;
+        assert_eq!(
+            select(&feed, &Version::parse("2.2.1")?)?.unwrap().version,
+            "2.3.0"
+        );
+        doc["payload"] = json!("[]");
+        assert!(signed_feed(&serde_json::to_vec(&doc)?, &key).is_err());
         Ok(())
     }
     #[test]

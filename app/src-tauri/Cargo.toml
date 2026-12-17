@@ -1,6 +1,6 @@
 [package]
 name = "allegro-voice-preview"
-version = "2.2.1"
+version = "2.2.2"
 edition = "2021"
 publish = false
 
@@ -32,6 +32,7 @@ unity-rs-core = "=0.7.1"
 cridecoder = "=0.3.9"
 hound = "3.5"
 tempfile = "3"
+ring = "0.17.14"
 
 [profile.release]
 strip = true
