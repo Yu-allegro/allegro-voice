@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { prepare } from './native'
 import { usePlayer } from './player'
 import type { PreparedEntry } from './lib/types'
 import type { VoiceStageEngine } from './stage/VoiceStageEngine'
 
+vi.mock('./stage/VoiceStageEngine', () => ({ VoiceStageEngine: class {} }))
 vi.mock('./native', () => ({ prepare: vi.fn() }))
 vi.mock('vue', async (load) => ({ ...await load<typeof import('vue')>(), onBeforeUnmount: vi.fn() }))
 
@@ -74,4 +76,26 @@ it('changing entries during loop reset never plays the new audio on the old cloc
   seek.resolve()
   await pending
   expect(play).not.toHaveBeenCalled()
+})
+
+it('only activates the last of twenty out-of-order selections', async () => {
+  const { player, error } = fixture()
+  const gates = Array.from({ length: 20 }, deferred)
+  const loadEntry = vi.fn()
+  player.host.value = {} as HTMLDivElement
+  player.engine.value = { loadEntry } as unknown as VoiceStageEngine
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('wave')))
+  vi.mocked(prepare).mockImplementation(async id => {
+    await gates[id].promise
+    return { entry: { id }, voiceUrl: 'test' } as PreparedEntry
+  })
+  const pending = gates.map((_, id) => player.load({ id } as PreparedEntry['entry'], '', false))
+  gates[19].resolve()
+  await pending[19]
+  for (const gate of gates) gate.resolve()
+  await Promise.all(pending)
+  expect(player.item.value?.entry.id).toBe(19)
+  expect(loadEntry).toHaveBeenCalledOnce()
+  expect(error).not.toHaveBeenCalled()
+  player.clear()
 })

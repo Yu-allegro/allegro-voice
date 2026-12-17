@@ -83,6 +83,7 @@ export interface CatalogData {
 export interface LipSyncData { fps: number; durationSec: number; rms: number[]; }
 
 export interface PreparedEntry {
+  audioMs?: number;
   entry: VoiceEntry;
   modelBundle: string;
   modelUrl: string;

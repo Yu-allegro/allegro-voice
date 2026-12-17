@@ -1,5 +1,6 @@
 import { alphaPass, straightAlpha } from '../alphaPass';
 import { encodeCanvas } from './canvasEncoder';
+import { ResourceCache } from './resourceCache';
 import { streamFrames } from './rawFrames';
 import * as PIXI from 'pixi.js';
 // Use Pixi's precompiled uniform sync so CSP can prohibit JavaScript eval.
@@ -127,6 +128,28 @@ export class VoiceStageEngine {
     bgPreset: 'archive', customBgDataUrl: null, showBubble: true, bubbleText: '',
     viewport: { width: 1920, height: 1080 }, zoom: 1.2, offsetX: 0, offsetY: 0,
   };
+  private readonly backgrounds = new ResourceCache<PIXI.Texture>(4, 64 * 1024 * 1024,
+    async key => { await PIXI.Assets.unload(key).catch(console.error); });
+  private motions?: ResourceCache<string>;
+  private binary?: Uint8Array;
+
+  beginBatch() {
+    this.motions = new ResourceCache<string>(64, 8 * 1024 * 1024);
+  }
+
+  batchStats() {
+    return {
+      hits: this.motions?.hits ?? 0, misses: this.motions?.misses ?? 0,
+      backgroundBytes: this.backgrounds.bytes, motionBytes: this.motions?.bytes ?? 0,
+      frameBytes: this.binary?.length ?? 0,
+    };
+  }
+
+  endBatch() {
+    this.motions = undefined;
+    this.binary = undefined;
+  }
+
   private initPromise: Promise<void>;
   private destroyed = false;
 
@@ -232,17 +255,35 @@ export class VoiceStageEngine {
     const reuse = this.model && !this.model.destroyed && this.currentPrepared?.modelUrl === prepared.modelUrl;
     const fetchJson = async (url?: string | null): Promise<Motion3JsonLike | null> => {
       if (!url) return null;
+      if (this.motions) {
+        // Reparse cached text so Cubism never shares mutable motion data.
+        const text = await this.motions.get(url, async () => {
+          const res = await fetch(url);
+          if (!res.ok) throw Error('无法读取动作或表情，请重新缓存这条语音');
+          const text = await res.text();
+          JSON.parse(text);
+          return text;
+        }, text => text.length * 2);
+        return JSON.parse(text);
+      }
       const response = await fetch(url);
       if (!response.ok) throw new Error('无法读取动作或表情，请重新缓存这条语音');
       return response.json();
     };
-    const [res, background, bodyJson, faceJson] = await Promise.all([
-      reuse ? null : fetch(prepared.modelUrl),
+    const loads = [
+      reuse ? Promise.resolve(null) : fetch(prepared.modelUrl),
       prepared.bgUrl && prepared.bgUrl === this.currentPrepared?.bgUrl && this.hdBgTex
-        ? this.hdBgTex : prepared.bgUrl ? PIXI.Assets.load<PIXI.Texture>(prepared.bgUrl).catch(() => null) : null,
+        ? Promise.resolve(this.hdBgTex) : prepared.bgUrl ? this.backgrounds.get(prepared.bgUrl,
+          () => PIXI.Assets.load<PIXI.Texture>(prepared.bgUrl!), tex => tex.width * tex.height * 4,
+          this.currentPrepared?.bgUrl ?? undefined).catch(() => null) : Promise.resolve(null),
       fetchJson(prepared.motionUrl),
       fetchJson(prepared.expressionUrl),
-    ]);
+    ] as const;
+    const [res, background, bodyJson, faceJson] = await Promise.all(loads).catch(async e => {
+      // Drain resource ownership changes before the next queued selection.
+      await Promise.allSettled(loads);
+      throw e;
+    });
     if (seq !== this.loadSeq || this.destroyed) return;
     if (res) await this.buildModel(prepared, seq, res);
     if (seq !== this.loadSeq || this.destroyed || !this.model) return;
@@ -269,6 +310,8 @@ export class VoiceStageEngine {
     await this.restartMotionsAtZero();
     if (seq !== this.loadSeq || this.destroyed) return;
     this.applyVisualState();
+    if (this.backgrounds) await this.backgrounds.trim(prepared.bgUrl ?? undefined);
+    if (this.destroyed || seq !== this.loadSeq) return;
     this.stepAt(0, 1 / 60, prepared.lipSync);
   }
 
@@ -534,6 +577,7 @@ export class VoiceStageEngine {
     width: number; height: number; fps: number; totalFrames: number; lipSync: LipSyncData;
     unpremultiplyAlpha: boolean; onProgress: (frame: number, total: number) => void;
     isCancelled: () => boolean; codec?: VideoEncoderConfig;
+    timing?: { draw: number; read: number };
     slots?: [Uint8Array, Uint8Array];
     transform?: (source: HTMLCanvasElement) => HTMLCanvasElement;
     onBatch: (bytes: Uint8Array, frames: number) => Promise<void>;
@@ -541,7 +585,7 @@ export class VoiceStageEngine {
     const { width, height, fps, totalFrames, lipSync, unpremultiplyAlpha, onProgress, isCancelled, onBatch } = opts;
     const gl = (this.app.renderer as PIXI.Renderer).gl;
     const frameBytes = width * height * 4;
-    const batchSize = Math.max(1, Math.floor((32 * 1024 * 1024) / frameBytes));
+    const batchSize = Math.max(1, Math.min(totalFrames, Math.floor((32 * 1024 * 1024) / frameBytes)));
     this.resizeStage(width, height);
     let pass: ReturnType<typeof alphaPass>;
     try {
@@ -550,15 +594,16 @@ export class VoiceStageEngine {
       const draw = (f: number) => {
         if (gl.isContextLost() || gl.drawingBufferWidth !== width || gl.drawingBufferHeight !== height)
           throw Error('显卡无法提供完整画面，请关闭占用显存的程序或降低分辨率后重试');
+        const started = performance.now();
         this.stepAt(f / fps, f === 0 ? 1 / 60 : dtSec, lipSync, Math.floor(f * lipSync.fps / fps));
+        if (opts.timing) opts.timing.draw += performance.now() - started;
       };
       if (opts.codec) {
         await encodeCanvas(this.app.view as HTMLCanvasElement, opts.codec, totalFrames, draw, isCancelled, onBatch, onProgress, opts.transform);
         return;
       }
       if (unpremultiplyAlpha) pass = alphaPass(width, height);
-      const read = (f: number, singleBuf: Uint8Array) => {
-        draw(f);
+      const pixels = (singleBuf: Uint8Array) => {
         if (pass) {
           if (pass.read(this.app.view as HTMLCanvasElement, singleBuf)) return;
           pass.close();
@@ -568,11 +613,19 @@ export class VoiceStageEngine {
         if (gl.getError() !== gl.NO_ERROR) throw Error('显卡读取画面失败，请降低分辨率后重试');
         if (unpremultiplyAlpha) straightAlpha(singleBuf, width);
       };
+      const read = (f: number, target: Uint8Array) => {
+        draw(f);
+        const started = performance.now();
+        pixels(target);
+        if (opts.timing) opts.timing.read += performance.now() - started;
+      };
       if (opts.slots) {
         await streamFrames(opts.slots, totalFrames, read, onBatch, isCancelled, onProgress);
         return;
       }
-      const batchBuf = new Uint8Array(frameBytes * batchSize);
+      const length = frameBytes * batchSize;
+      const batchBuf = this.binary && this.binary.length >= length ? this.binary : new Uint8Array(length);
+      if (this.motions) this.binary = batchBuf;
       let batchCount = 0;
       for (let f = 0; f < totalFrames; f++) {
         if (isCancelled()) break;
@@ -593,6 +646,8 @@ export class VoiceStageEngine {
 
   destroy(): void {
     this.destroyed = true;
+    this.endBatch();
+    void this.loading.then(() => this.backgrounds.clear()).catch(console.error);
     this.model?.destroy({ texture: true, baseTexture: true });
     this.resetSimulation = undefined;
     this.customBgTex?.destroy(true);

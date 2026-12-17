@@ -227,7 +227,7 @@ function skip(sign: number) {
   const rows = takesRows.value
   const items = rows.map((r) => r.entry)
   if (items?.length)
-    void select(items[(items.findIndex((e) => e.id === entry.value?.id) + sign + items.length) % items.length])
+    void select(items[(items.findIndex((e) => e.id === entry.value?.id) + sign + items.length) % items.length]).catch(fail)
 }
 function matches(e: VoiceEntry) {
   if (!group.value) return false
@@ -423,7 +423,7 @@ async function saveCurrent(format: 'wav' | 'png') {
   finally { picking.value = false }
 }
 
-const { job, cancelJob, progress, cancel, resumeAt, changes, needsImage, resumeLabel, detail, failures, temporary, cleanTemporary } =
+const { report, job, cancelJob, progress, cancel, resumeAt, changes, needsImage, resumeLabel, detail, failures, temporary, cleanTemporary } =
   useExportJob({ info, player, group, data, cfg, cached, lock, right, busy, visual, customHash, options, tell })
 async function copyFailures() {
   try {
@@ -436,7 +436,7 @@ function key(e: KeyboardEvent) {
     if (installing.value || working.value || onboarding.value || settings.value) return
     e.preventDefault()
     left.value = true
-    void nextTick(() => sidebarRef.value?.focusSearch())
+    void nextTick(() => sidebarRef.value?.focusSearch()).catch(fail)
     return
   }
   if (installing.value || working.value || onboarding.value || e.ctrlKey || e.altKey || e.metaKey) return
@@ -454,7 +454,7 @@ function key(e: KeyboardEvent) {
   if (!e.repeat && e.key === '/') {
     e.preventDefault()
     left.value = true
-    void nextTick(() => sidebarRef.value?.focusSearch())
+    void nextTick(() => sidebarRef.value?.focusSearch()).catch(fail)
     return
   }
   if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
@@ -467,18 +467,18 @@ function key(e: KeyboardEvent) {
   if (!item.value) return
   if (e.code === 'Space') {
     e.preventDefault()
-    void toggle()
+    void toggle().catch(fail)
   }
   if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
     e.preventDefault()
     begin()
     seek(time.value + (e.key === 'ArrowLeft' ? -0.1 : 0.1))
-    void end()
+    void end().catch(fail)
   }
 }
 onMounted(async () => {
   window.addEventListener('keydown', key)
-  if (!info.smoke && automatic.value) void checkUpdate()
+  if (!info.smoke && automatic.value) void checkUpdate().catch(fail)
   if (shouldShowOnboarding(info.smoke)) onboarding.value = true
   try {
     cfg.value = await invoke<Config>('load_config')
@@ -502,6 +502,8 @@ onMounted(async () => {
           tail.value = 0
           const count = await job('all', resumeAt.value)
           if (count === undefined || error.value) throw Error(notice.value || 'Group export failed')
+          if (!report.value.includes('音频处理') || !report.value.includes('动作与表情复用'))
+            throw Error('Missing batch timing report')
           return count
         },
       )
@@ -828,7 +830,11 @@ onBeforeUnmount(() => {
               <span class="truncate">{{ cfg.outputDir }}</span><ChevronDown />
             </button>
           </fieldset>
-          <section v-if="failures.length || temporary" class="report">
+          <section v-if="report || failures.length || temporary" class="report">
+            <details v-if="report">
+              <summary>{{ report.split('\n', 1)[0] }}</summary>
+              <textarea readonly aria-label="导出耗时明细" rows="6" :value="report" @focus="($event.target as HTMLTextAreaElement).select()" />
+            </details>
             <small v-if="temporary">{{ temporary }} <button :disabled="lock" @click="cleanTemporary">清理残留文件</button></small>
             <template v-if="failures.length">
               <strong>失败清单 · {{ failures.length }} 条</strong>

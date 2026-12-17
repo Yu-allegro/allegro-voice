@@ -33,6 +33,7 @@ export function useExportJob(ctx: Context) {
   const { item, loading, tail, stop, time } = player
   const checkpoint = shallowRef(info.checkpoint)
   const progress = ref(0), cancel = ref(false), detail = ref(''), failures = ref<string[]>([])
+  const report = ref('')
   const temporary = ref('')
   let temporaryDir = ''
   async function cleanTemporary() {
@@ -78,7 +79,7 @@ export function useExportJob(ctx: Context) {
   }
   async function job(kind: 'cache' | 'one' | 'all' | 'text', start = 0) {
     const g = group.value, original = item.value
-    if (!g || lock.value || loading.value || (kind === 'one' && !original)) return
+    if (!g || controller || lock.value || loading.value || (kind === 'one' && !original)) return
     if (start && (start !== resumeAt.value || needsImage.value)) return
     const video = kind === 'one' || kind === 'all'
     const settings = (start && checkpoint.value?.settings) || current.value
@@ -94,6 +95,10 @@ export function useExportJob(ctx: Context) {
     const indices = queue.map((_, i) => i).filter(i => i >= start || failed.has(i))
     let done = start - failed.size, next = start, stage = player.engine.value
     const started = performance.now()
+    const rows: string[] = []
+    let exportError = false
+    const ms = (n: number) => Math.round(n) + ' 毫秒'
+    report.value = ''
     right.value = true
     cancel.value = false
     controller = new AbortController()
@@ -110,6 +115,7 @@ export function useExportJob(ctx: Context) {
       }
       if (video) {
         stage = await player.ensureStage()
+        if (batch) stage.beginBatch()
         const count = await call<number>('temporary', { outputDir: out })
         temporaryDir = out
         if (count) temporary.value = '输出目录中有 ' + count + ' 个上次中断遗留的未完成临时文件。'
@@ -145,6 +151,7 @@ export function useExportJob(ctx: Context) {
         const e = queue[i]
         busy.value = `导出 ${i + 1} / ${queue.length} · ${e.characterName}`
         try {
+          const waiting = performance.now()
           let p: PreparedEntry
           if (kind === 'one') p = original!
           else {
@@ -158,15 +165,25 @@ export function useExportJob(ctx: Context) {
           }
           if (p.motionWarning) throw Error(p.motionWarning)
           if (video && stage) {
+            const loaded = performance.now()
             if (batch) {
               if (pos + 1 < indices.length) pending = prefetch(queue[indices[pos + 1]].id)
               await stage.loadEntry(p)
             }
             if (cancel.value) break
             const file = `${e.id}_${sanitizeFileName(e.characterName)}.${ext(options.format)}`
-            await render(stage, p, { ...scene, bubbleText: batch ? e.serif : scene.bubbleText },
+            const ready = performance.now()
+            const result = await render(stage, p, { ...scene, bubbleText: batch ? e.serif : scene.bubbleText },
               { format: options.format, fps, tail: delay, hardware, fast }, join(out, file),
               () => cancel.value, f => (progress.value = (pos + f) / indices.length), controller.signal)
+            const t = result.timing
+            const elapsed = performance.now() - waiting
+            const preparation = batch ? '资源等待 ' + ms(loaded - waiting) + '，音频处理 ' + ms(p.audioMs ?? 0) +
+              '，舞台加载 ' + ms(ready - loaded) + '，' : ''
+            rows.push(e.id + ' · ' + e.characterName + ' · ' + width + '×' + height + ' · ' + fps + ' 帧/秒 · ' +
+              (result.encoder === 'copy' ? '浏览器编码' : result.encoder) + ' · 用时 ' + ms(elapsed) + '\n' +
+              preparation + '绘制 ' + ms(t.draw) + '，读取画面 ' + ms(t.read) + '，传输 ' + ms(t.send) +
+              '，从绘制到写入文件 ' + ms(t.pipeline) + '，其中收尾 ' + ms(t.finish))
           }
           failed.delete(i)
           done++
@@ -189,7 +206,10 @@ export function useExportJob(ctx: Context) {
       return done
     } catch (err) {
       if (cancel.value) tell(`已取消，已完成 ${done}/${queue.length} 条`)
-      else tell(`${busy.value} · ${err}`, true)
+      else {
+        exportError = true
+        tell(`${busy.value} · ${err}`, true)
+      }
     } finally {
       try {
         if (video && stage && original) {
@@ -201,9 +221,19 @@ export function useExportJob(ctx: Context) {
         player.clear()
         tell(String(e), true)
       }
+      if (video) {
+        const stats = batch ? stage?.batchStats() : undefined
+        const memory = stats ? '\n动作与表情复用 ' + stats.hits + ' 次，读取 ' + stats.misses + ' 次。' +
+          '结束时背景、动作和备用画面缓冲合计约 ' +
+          ((stats.backgroundBytes + stats.motionBytes + stats.frameBytes) / 1048576).toFixed(1) + ' 兆字节。' : ''
+        if (batch) stage?.endBatch()
+        report.value = (cancel.value ? '已停止' : exportError ? '导出中断' : '本次导出') + ' · 成功 ' + rows.length + ' 条 · 失败 ' +
+          (failures.value.length + (exportError && !batch ? 1 : 0)) + ' 条 · 总用时 ' + ms(performance.now() - started) + memory +
+          '\n部分步骤同时进行，耗时不能直接相加。\n' + rows.join('\n')
+      }
       controller = undefined
       busy.value = ''
     }
   }
-  return { job, cancelJob, progress, cancel, resumeAt, changes, needsImage, resumeLabel, detail, failures, temporary, cleanTemporary }
+  return { report, job, cancelJob, progress, cancel, resumeAt, changes, needsImage, resumeLabel, detail, failures, temporary, cleanTemporary }
 }

@@ -7,7 +7,7 @@ async function start() {
   const app = createApp(Studio, { info })
   app.config.errorHandler = (e) => {
     console.error(e)
-    if (info.smoke) void invoke('smoke_result', { report: { ok: false, error: String(e) } })
+    if (info.smoke) void invoke('smoke_result', { report: { ok: false, error: String(e) } }).catch(console.error)
   }
   app.mount('#root')
 }

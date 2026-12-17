@@ -10,7 +10,7 @@ vi.mock('./native', () => ({ call, prepare, render, join: (a: string, b: string)
 const entries = [1, 2, 3].map(id => ({ id, characterName: 'Test', serif: 'Text' }))
 const prepared = (id: number) => ({ entry: entries[id - 1] })
 function fixture() {
-  const stage = { loadEntry: vi.fn() }
+  const stage = { beginBatch: vi.fn(), batchStats: vi.fn(), endBatch: vi.fn(), loadEntry: vi.fn() }
   const player = {
     item: shallowRef<PreparedEntry>(), engine: shallowRef(), stop: vi.fn(), loading: ref(false),
     tail: ref(1), ensureStage: vi.fn(async () => stage),
@@ -28,16 +28,17 @@ function fixture() {
   return { ...useExportJob(ctx), ctx }
 }
 
+const sample = { encoder: 'copy', timing: { draw: 11, read: 2, send: 4, pipeline: 23, finish: 5 } }
 beforeEach(() => {
   call.mockReset().mockResolvedValue(0)
   prepare.mockReset().mockImplementation(async id => prepared(id))
-  render.mockReset().mockResolvedValue({})
+  render.mockReset().mockResolvedValue(sample)
 })
 
 it('exports without a loaded preview and retries only failed indices with the saved settings', async () => {
   const { ctx, job, failures, resumeAt, changes } = fixture()
   prepare.mockResolvedValueOnce(prepared(1)).mockRejectedValueOnce(Error('offline'))
-  render.mockImplementationOnce(async () => expect(prepare).toHaveBeenCalledWith(2))
+  render.mockImplementationOnce(async () => { expect(prepare).toHaveBeenCalledWith(2); return sample })
   expect(await job('all')).toBe(2)
   expect(failures.value).toEqual(['2 · Test · Error: offline'])
   expect(resumeAt.value).toBe(3)
@@ -92,4 +93,19 @@ it('drains in-flight cache requests without scheduling more after cancellation',
   expect(await result).toBe(3)
   expect(progress.value).toBe(0.75)
   expect(prepare).toHaveBeenCalledTimes(3)
+})
+
+it('reports only the current run and drains cancellation before retry', async () => {
+  const { job, cancelJob, report } = fixture()
+  render.mockImplementationOnce(async () => {
+    cancelJob()
+    expect(await job('all')).toBeUndefined()
+    throw Error('cancelled')
+  })
+  expect(await job('all')).toBe(0)
+  expect(report.value).toContain('已停止')
+  expect(await job('all')).toBe(3)
+  expect(report.value).toContain('成功 3 条')
+  expect(report.value).toContain('绘制 11 毫秒')
+  expect(report.value).not.toContain('已停止')
 })

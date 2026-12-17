@@ -140,6 +140,7 @@ export async function test(
     if (!group.entries.every(e => ids.includes(e.id))) throw Error('Incomplete stress fixture')
     const start = performance.now()
     let bytes = 0
+    engine.beginBatch()
     for (let i = 0; i < 1000; i++) {
       const entry = await prepare(group.entries[i % group.entries.length].id)
       await engine.loadEntry(entry)
@@ -152,6 +153,7 @@ export async function test(
       bytes += result.bytes
       if ((i + 1) % 100 === 0) results.push({ count: i + 1, ms: performance.now() - start, bytes })
     }
+    engine.endBatch()
     return invoke('smoke_result', { report: { ...report, id, results } })
   }
   if (info.smokeBench) {

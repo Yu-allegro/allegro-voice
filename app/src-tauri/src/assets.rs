@@ -570,15 +570,19 @@ pub fn prepare(lib: &Library, e: &V, costume: &str) -> Result<V> {
     let f = files(&root, e, costume);
     let folder = root.join(&f.folder);
     let wav = root.join(&f.wav);
-    let (lip, bg, body, face, warning) = std::thread::scope(|scope| -> Result<_> {
-        let voice = scope.spawn(|| audio(lib, text(e, "voiceBundleName"), &f.cue, &wav));
+    let ((lip, audio_ms), bg, body, face, warning) = std::thread::scope(|scope| -> Result<_> {
+        let voice = scope.spawn(|| {
+            let started = std::time::Instant::now();
+            let result = audio(lib, text(e, "voiceBundleName"), &f.cue, &wav);
+            (result, started.elapsed().as_secs_f64() * 1000.0)
+        });
         let bg = scope.spawn(|| background(lib, &root));
         let t = model(lib, &f.model, &folder)?;
         let (body, face, warning) = clips(lib, e, &root, &folder, &f, t)?;
-        let lip = voice
+        let (lip, audio_ms) = voice
             .join()
-            .map_err(|_| anyhow::anyhow!("语音处理失败"))??;
-        Ok((lip, bg.join().unwrap_or_default(), body, face, warning))
+            .map_err(|_| anyhow::anyhow!("语音处理失败"))?;
+        Ok(((lip?, audio_ms), bg.join().unwrap_or_default(), body, face, warning))
     })?;
     if warning.is_none() {
         let lock = lib.resource_lock(&f.ready);
@@ -594,7 +598,7 @@ pub fn prepare(lib: &Library, e: &V, costume: &str) -> Result<V> {
     Ok(json!({
         "assetOrigins":lib.origins.list(), "entry":e, "modelBundle":f.model, "modelUrl":url(&format!("{}/model.model3.json",f.folder)),
         "motionUrl":url(&body), "expressionUrl":face.as_deref().map(url), "motionWarning":warning,
-        "voiceUrl":url(&f.wav), "voicePath":wav, "lipSync":lip, "bgUrl":bg.as_deref().map(url)
+        "voiceUrl":url(&f.wav), "voicePath":wav, "lipSync":lip, "audioMs":audio_ms, "bgUrl":bg.as_deref().map(url)
     }))
 }
 

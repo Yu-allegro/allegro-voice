@@ -55,6 +55,7 @@ export async function render(
     { format, fps, hardware, tail } = options
   const totalFrames = frameCount(p.lipSync.durationSec, tail, fps)
   await engine.setVisualState({ ...visual, bgPreset: format === 'mp4' ? visual.bgPreset : 'transparent' })
+  const timing = { draw: 0, read: 0, send: 0, pipeline: 0, finish: 0 }
   const run = async (
     codec?: VideoEncoderConfig,
     encodedColor?: VideoColor,
@@ -71,14 +72,18 @@ export async function render(
       outputPath,
       totalFrames,
     })
-    const abort = () => call('cancel', { jobId }).catch(() => {})
-    signal?.addEventListener('abort', abort, { once: true })
+    let cancelling: Promise<unknown> | undefined
+    const abort = () => cancelling ??= call('cancel', { jobId }).catch(console.error)
+    const onAbort = () => { void abort() }
+    signal?.addEventListener('abort', onAbort, { once: true })
     let shared: Awaited<ReturnType<typeof sharedFrames>>
+    const pipelineStart = performance.now()
     let frame = 0
     try {
       if (cancelled()) throw Error('已取消导出')
       if (!codec && !options.binaryOnly) shared = await sharedFrames(jobId, width * height * 4, () => invoke('share_frames', { jobId }))
       await engine.exportFrames({
+        timing,
         slots: shared?.slots,
         width,
         height,
@@ -91,21 +96,26 @@ export async function render(
         isCancelled: cancelled,
         onProgress: (f, n) => progress(f / n),
         onBatch: async (bytes, n) => {
+          const sent = performance.now()
           if (shared) await call<void>('shared', { jobId, frame })
           else await invoke<void>('frames', bytes, {
             headers: { 'x-job': jobId, 'x-frames': String(n), 'x-first': String(frame) },
           })
+          timing.send += performance.now() - sent
           frame += n
         },
       })
       if (cancelled()) throw Error('已取消导出')
+      const finish = performance.now()
       const result = await call<{ frames: number; bytes: number; elapsedSec: number }>('finish', { jobId })
-      return { ...result, encoder, format, encodedColor, shared: !!shared }
+      timing.finish += performance.now() - finish
+      return { ...result, timing, encoder, format, encodedColor, shared: !!shared }
     } catch (e) {
       await abort()
       throw e
     } finally {
-      signal?.removeEventListener('abort', abort)
+      timing.pipeline += performance.now() - pipelineStart
+      signal?.removeEventListener('abort', onAbort)
       shared?.close()
     }
   }

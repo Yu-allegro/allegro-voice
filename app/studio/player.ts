@@ -56,7 +56,7 @@ export function usePlayer(error: (message: unknown) => void) {
     time.value = next
     if (next >= total.value) {
       stop()
-      if (loop.value) void toggle()
+      if (loop.value) void toggle().catch(error)
       return
     }
     frame = requestAnimationFrame(tick)
