@@ -24,7 +24,7 @@ regex = "1"
 percent-encoding = "2"
 sha1 = "0.10"
 sha2 = "0.10"
-aes = "0.8"
+aes = "0.9"
 cbc = { version="0.1", features=["alloc"] }
 rmp-serde = "1"
 reqwest = { version="0.13", default-features=false, features=["blocking", "native-tls", "gzip", "json"] }
