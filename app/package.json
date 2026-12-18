@@ -1,6 +1,6 @@
 {
   "name": "allegro-voice-app",
-  "version": "2.2.2",
+  "version": "2.2.3",
   "private": true,
   "description": "Allegro Voice — Project SEKAI Live2D 语音播放器与离线批量录制工具",
   "type": "module",

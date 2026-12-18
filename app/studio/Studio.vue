@@ -790,24 +790,26 @@ onBeforeUnmount(() => {
                 {{ ext(f).toUpperCase() }}
               </button>
             </div>
-            <label
-              >帧率<select v-model="options.fps">
-                <option :value="60">60 fps</option>
-                <option :value="30">30 fps</option>
-              </select></label
-            >
-            <label
-              >尾延
-              <input
-                type="number"
-                min="0"
-                max="60"
-                step="0.5"
-                :value="tail"
-                @change="onTailChange"
-              />
-              秒</label
-            >
+            <div class="export-pair">
+              <label
+                >帧率<select v-model="options.fps">
+                  <option :value="60">60 fps</option>
+                  <option :value="30">30 fps</option>
+                </select></label
+              >
+              <label
+                >尾延<span class="unit-input"
+                  ><input
+                    type="number"
+                    min="0"
+                    max="60"
+                    step="0.5"
+                    :value="tail"
+                    @change="onTailChange"
+                  /><span>秒</span></span
+                ></label
+              >
+            </div>
             <label
               v-if="options.format === 'mp4'"
               title="兼容模式固定为 BT.709 有限范围，适合 VLC 和剪辑软件。快速模式使用编码器原生范围。"

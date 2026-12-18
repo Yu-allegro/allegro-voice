@@ -54,7 +54,7 @@ jobs:
         if: github.ref_type == 'tag'
         with:
           generate_release_notes: true
-          body: ${{ github.ref_name == 'v2.2.2' && 'Studio 现已支持双源更新。检查版本和下载更新时优先使用 CNB，失败时自动切换到 GitHub。新增 CNB 更新清单签名验证，保留安装包大小和 SHA-256 校验。旧版用户可通过原更新渠道升级，或下载 ZIP 解压使用。' || '' }}
+          body: ${{ github.ref_name == 'v2.2.3' && '全面优化 Studio 前端视觉与细节体验：采用精致玻璃工作台风格，重构浅色与深色双主题层次、舞台中心微光与深色透明棋盘格适配；升级胶囊开关、自定义下拉箭头、自定义细滚动条与渐变导出进度条；将导出面板中的「帧率」与「尾延」合并为并排双列并内嵌单位，底部保存按钮等宽对齐。功能与导出流程保持不变，支持通过应用内更新升级或下载 ZIP 解压使用。' || '' }}
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
           files: |
