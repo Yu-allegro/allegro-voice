@@ -54,7 +54,7 @@ jobs:
         if: github.ref_type == 'tag'
         with:
           generate_release_notes: true
-          body: ${{ github.ref_name == 'v2.2.3' && '全面优化 Studio 前端视觉与细节体验：采用精致玻璃工作台风格，重构浅色与深色双主题层次、舞台中心微光与深色透明棋盘格适配；升级胶囊开关、自定义下拉箭头、自定义细滚动条与渐变导出进度条；将导出面板中的「帧率」与「尾延」合并为并排双列并内嵌单位，底部保存按钮等宽对齐。功能与导出流程保持不变，支持通过应用内更新升级或下载 ZIP 解压使用。' || '' }}
+          body: ${{ github.ref_name == 'v2.2.4' && '修复镜音铃（RIN）和镜音连（LEN）同日纪念语音被归入「日常 / 季节」的问题。2020 至 2026 年的 379 条语音现已按年份和纪念对象分别归入「生日 / 纪念」，包括虚拟歌手的祝福语音。升级后无需清除缓存。' || '' }}
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
           files: |

@@ -140,6 +140,66 @@ fn bundles(
     (model, motion)
 }
 
+type Occasion = (String, u64, u64);
+
+fn occasion_groups<'a>(bucket: Vec<&'a V>, pattern: &Regex) -> Vec<(Occasion, Vec<&'a V>)> {
+    let start = num(bucket[0], "publishedAt");
+    // The 2020 release only has partvoice rows, with no target in the cue name.
+    if start == 1_608_994_800_000 {
+        return [(22, 614..=619), (23, 620..=625)]
+            .into_iter()
+            .filter_map(|(target, ids)| {
+                let lines: Vec<_> = bucket
+                    .iter()
+                    .copied()
+                    .filter(|r| ids.contains(&num(r, "id")))
+                    .collect();
+                (!lines.is_empty()).then(|| (("anniversary".into(), target, 2020), lines))
+            })
+            .collect();
+    }
+
+    let mut markers = Vec::new();
+    for (index, row) in bucket.iter().enumerate() {
+        let voice = text(row, "voice");
+        let Some(m) = pattern.captures(voice) else {
+            continue;
+        };
+        let id = m[2].parse::<u64>().unwrap();
+        let year = match m.get(3) {
+            // Only the 2021 Kagamine cues omit the year in this window.
+            None if start == 1_640_530_800_000
+                && matches!(id, 22 | 23)
+                && &m[1] == "anniversary" =>
+            {
+                2021
+            }
+            None => continue,
+            Some(s) => s.as_str().parse::<u64>().unwrap(),
+        };
+        let key = (m[1].to_owned(), id, year);
+        if markers.last().is_none_or(|(_, last)| last != &key) {
+            markers.push((index, key));
+        }
+    }
+    match markers.as_slice() {
+        [(_, key)] => vec![(key.clone(), bucket)],
+        // Rows are ordered by master ID. Each target's named cues are followed
+        // by its virtual singers, even when Len comes first (2024).
+        [(0, a), (split, b)]
+            if a.0 == "anniversary"
+                && b.0 == "anniversary"
+                && a.2 == b.2
+                && matches!((a.1, b.1), (22, 23) | (23, 22)) =>
+        {
+            let mut first = bucket;
+            let second = first.split_off(*split);
+            vec![(a.clone(), first), (b.clone(), second)]
+        }
+        _ => vec![],
+    }
+}
+
 pub fn build(master: &V, exists: impl Fn(&str) -> bool) -> V {
     let people: HashMap<_, _> = rows(master, "gameCharacters")
         .iter()
@@ -190,26 +250,16 @@ pub fn build(master: &V, exists: impl Fn(&str) -> bool) -> V {
         json!({"id":r["id"],"characterId":cid,"characterName":full,"unit":unit,"unitLabel":label,"speakerLabel":speaker,"accentColor":color(cid),"serif":text(r,"serif"),"voice":text(r,"voice"),"motion":text(r,"motion"),"expression":text(r,"expression"),"assetbundleName":ab,"publishedAt":num(r,"publishedAt"),"closedAt":num(r,"closedAt"),"specialSeasonId":num(r,"specialSeasonId"),"modelBundleName":model,"motionBundleName":motion[0],"motionBundleFallbacks":motion[1..],"voiceBundleName":format!("sound/system_live2d/voice/{ab}")})
     };
     let pattern =
-        Regex::new(r"^system_(birthday|anniversary)_([0-9]{3})_add([0-9]{4})_[0-9]{3}(?:_.*)?$")
+        Regex::new(r"^system_(birthday|anniversary)_([0-9]{3})_add([0-9]{4})?_[0-9]{3}(?:_.*)?$")
             .unwrap();
     let mut birthday = vec![];
     let mut used = HashSet::new();
-    for ((start, end), mut bucket) in windows {
-        let ids: HashSet<_> = bucket
-            .iter()
-            .filter_map(|e| pattern.captures(text(e, "voice")))
-            .map(|m| {
-                (
-                    m[1].to_owned(),
-                    m[2].parse::<u64>().unwrap(),
-                    m[3].parse::<u64>().unwrap(),
-                )
-            })
-            .collect();
-        if ids.len() != 1 {
-            continue;
-        }
-        let (kind, id, year) = ids.into_iter().next().unwrap();
+    for ((kind, id, year), mut bucket) in windows
+        .into_values()
+        .flat_map(|rows| occasion_groups(rows, &pattern))
+    {
+        let start = num(bucket[0], "publishedAt");
+        let end = num(bucket[0], "closedAt");
         let suffix = if kind == "anniversary" {
             "記念日"
         } else {
@@ -287,6 +337,45 @@ pub fn export_text(group: &V, out: &Path) -> Result<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn kagamine_anniversaries_keep_each_singers_block() {
+        let master = json!({"systemLive2ds":[
+            {"id":614,"publishedAt":1608994800000u64,"characterId":22,"voice":"partvoice_20_022"},
+            {"id":619,"publishedAt":1608994800000u64,"characterId":26,"voice":"partvoice_30_026"},
+            {"id":620,"publishedAt":1608994800000u64,"characterId":23,"voice":"partvoice_20_023"},
+            {"id":625,"publishedAt":1608994800000u64,"characterId":26,"voice":"partvoice_07_026"},
+            {"id":1333,"publishedAt":1640530800000u64,"characterId":1,"voice":"system_anniversary_022_add_001"},
+            {"id":1355,"publishedAt":1640530800000u64,"characterId":23,"voice":"partvoice_07_023"},
+            {"id":1364,"publishedAt":1640530800000u64,"characterId":1,"voice":"system_anniversary_023_add_001"},
+            {"id":1380,"publishedAt":1640530800000u64,"characterId":21,"voice":"partvoice_20_021_piapro"},
+            {"id":5002,"publishedAt":100,"characterId":21,"voice":"partvoice_01_021_night"},
+            {"id":4941,"publishedAt":100,"characterId":1,"voice":"system_anniversary_023_add2024_001"},
+            {"id":4971,"publishedAt":100,"characterId":21,"voice":"partvoice_01_021_night"},
+            {"id":4972,"publishedAt":100,"characterId":1,"voice":"system_anniversary_022_add2024_001"}
+        ]});
+        let cat = build(&master, |_| true);
+        let groups = rows(&cat, "birthdayGroups");
+        assert_eq!(groups.len(), 6);
+        for (key, ids) in [
+            ("anniversary_2020_022", [614, 619]),
+            ("anniversary_2020_023", [620, 625]),
+            ("anniversary_2021_022", [1333, 1355]),
+            ("anniversary_2021_023", [1364, 1380]),
+            ("anniversary_2024_022", [4972, 5002]),
+            ("anniversary_2024_023", [4941, 4971]),
+        ] {
+            let group = groups.iter().find(|g| g["key"] == key).unwrap();
+            assert_eq!(
+                rows(group, "entries")
+                    .iter()
+                    .map(|e| num(e, "id"))
+                    .collect::<Vec<_>>(),
+                ids
+            );
+        }
+        assert!(rows(&cat, "otherGroups").is_empty());
+    }
+
     #[test]
     fn birthday_window_groups_related_lines_in_speaker_order() {
         let master = json!({"gameCharacters":[{"id":1,"givenName":"Test"}],"systemLive2ds":[
