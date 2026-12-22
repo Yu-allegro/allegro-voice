@@ -1,5 +1,5 @@
 use crate::{
-    atomic,
+    atomic, hex_lower,
     library::{Library, Origins},
     num, read_json, text, LockExt,
 };
@@ -19,7 +19,7 @@ use unity_rs_core::{
     studio::{Studio, StudioObject},
 };
 fn hash(s: &str) -> String {
-    format!("{:x}", Sha1::digest(s))[..12].into()
+    hex_lower(Sha1::digest(s))[..12].into()
 }
 fn filename(s: &str) -> String {
     s.chars()

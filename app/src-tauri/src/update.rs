@@ -1,5 +1,6 @@
 //! The portable Studio distribution is a single executable. Only consume
 //! versioned assets from this repository, never a URL supplied by the WebView.
+use crate::hex_lower;
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::blocking::Client;
@@ -204,7 +205,7 @@ fn verified(
         }
     }
     ensure!(
-        bytes == release.size && format!("{:x}", sha.finalize()) == release.digest,
+        bytes == release.size && hex_lower(sha.finalize()) == release.digest,
         "更新包校验失败，已保留当前版本"
     );
     tmp.as_file().sync_all()?;
@@ -250,8 +251,15 @@ fn backup_digest(exe: &Path) -> Result<String> {
     let mut file = fs::File::open(exe)?;
     ensure!(file.metadata()?.len() <= MAX_BYTES, "备份文件过大");
     let mut sha = Sha256::new();
-    std::io::copy(&mut file, &mut sha)?;
-    Ok(format!("{:x}", sha.finalize()))
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        sha.update(&buf[..n]);
+    }
+    Ok(hex_lower(sha.finalize()))
 }
 fn prune(dir: &Path) -> Result<()> {
     use std::os::windows::fs::MetadataExt;
@@ -372,7 +380,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     fn release(v: &str) -> Value {
-        json!({"draft":false,"tag_name":format!("v{v}"),"assets":[{"name":filename(v),"state":"uploaded","size":3,"digest":format!("sha256:{:x}",Sha256::digest(b"new"))}]})
+        json!({"draft":false,"tag_name":format!("v{v}"),"assets":[{"name":filename(v),"state":"uploaded","size":3,"digest":format!("sha256:{}", hex_lower(Sha256::digest(b"new")))}]})
     }
     #[test]
     fn progress_and_backup_retention() -> Result<()> {

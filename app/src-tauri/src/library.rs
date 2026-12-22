@@ -1,4 +1,4 @@
-use crate::{atomic, catalog, num, read_json, text, LockExt};
+use crate::{atomic, catalog, hex_lower, num, read_json, text, LockExt};
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::blocking::Client;
 use serde_json::{json, Value as V};
@@ -669,7 +669,7 @@ impl Library {
             "无效的资源名"
         );
         if let Some(s) = &self.snapshot {
-            let p = s.join("assets").join(format!("{:x}", Sha256::digest(name)));
+            let p = s.join("assets").join(hex_lower(Sha256::digest(name)));
             if p.is_file() {
                 let bytes = fs::read(p)?;
                 origins.record("local");
@@ -684,7 +684,7 @@ impl Library {
         let path = self
             .dir
             .join("bundles")
-            .join(format!("{:x}", Sha256::digest(format!("{name}|{hash}"))));
+            .join(hex_lower(Sha256::digest(format!("{name}|{hash}"))));
         self.cached_bundle(&path, origins, || self.download_bundle(name, hash))
     }
     fn cached_bundle(

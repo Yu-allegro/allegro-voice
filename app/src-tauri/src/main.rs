@@ -27,6 +27,15 @@ fn atomic(p: &std::path::Path, data: &[u8]) -> anyhow::Result<()> {
     tmp.persist(p)?;
     Ok(())
 }
+fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
 mod backend;
 
 trait LockExt<T> {
@@ -168,7 +177,7 @@ async fn pick(window: tauri::WebviewWindow, kind: String, title: String) -> Resu
                 return Err("背景图片超过 20 MiB，请压缩后重试".into());
             }
             use sha2::Digest;
-            result["hash"] = json!(format!("{:x}", sha2::Sha256::digest(&data)));
+            result["hash"] = json!(hex_lower(sha2::Sha256::digest(&data)));
             result["dataUrl"] = Value::String(format!(
                 "data:image/{mime};base64,{}",
                 STANDARD.encode(data)
