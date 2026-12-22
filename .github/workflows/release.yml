@@ -50,11 +50,23 @@ jobs:
             }
             "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
           }
+      - name: Extract tag release notes
+        id: notes
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $body = ''
+          if ((git cat-file -t "refs/tags/$tag" 2>$null) -eq 'tag') {
+            $body = ((git for-each-ref --format="%(contents)" "refs/tags/$tag") -join "`n").Trim()
+          }
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "body<<EOF_RELEASE_NOTES`n$body`nEOF_RELEASE_NOTES`n", $utf8)
       - uses: softprops/action-gh-release@v2
         if: github.ref_type == 'tag'
         with:
           generate_release_notes: true
-          body: ${{ github.ref_name == 'v2.2.4' && '修复镜音铃（RIN）和镜音连（LEN）同日纪念语音被归入「日常 / 季节」的问题。2020 至 2026 年的 379 条语音现已按年份和纪念对象分别归入「生日 / 纪念」，包括虚拟歌手的祝福语音。升级后无需清除缓存。' || '' }}
+          body: ${{ steps.notes.outputs.body }}
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
           files: |
