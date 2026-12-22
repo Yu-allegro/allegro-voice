@@ -270,15 +270,16 @@ fieldset {
 .studio {
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-lens: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
   --paper: #fafcfe;
-  --panel: rgba(252, 253, 255, 0.86);
+  --panel: rgba(252, 253, 255, 0.88);
   --ground: #ecf1f7;
   --field: #f2f5fa;
   --field-hover: #edf2f8;
   --ink: #131c2e;
-  --muted: #64748b;
-  --line: rgba(15, 23, 42, 0.085);
+  --muted: #56657c;
+  --line: rgba(15, 23, 42, 0.09);
   --hover: rgba(15, 23, 42, 0.048);
   --soft: color-mix(in srgb, var(--character) 13%, var(--paper));
   --soft-strong: color-mix(in srgb, var(--character) 20%, var(--paper));
@@ -310,13 +311,13 @@ fieldset {
 
 .studio.dark {
   --paper: #111622;
-  --panel: rgba(17, 22, 34, 0.84);
+  --panel: rgba(17, 22, 34, 0.86);
   --ground: #080b12;
   --field: #171e2e;
   --field-hover: #1c2436;
   --ink: #f0f4fc;
-  --muted: #8e9eb8;
-  --line: rgba(255, 255, 255, 0.085);
+  --muted: #98a7c0;
+  --line: rgba(255, 255, 255, 0.095);
   --hover: rgba(255, 255, 255, 0.06);
   --soft: color-mix(in srgb, var(--character) 15%, var(--paper));
   --soft-strong: color-mix(in srgb, var(--character) 24%, var(--paper));
@@ -1893,7 +1894,7 @@ mark {
   transform-origin: center;
   transition:
     opacity 220ms var(--ease-out),
-    transform 240ms var(--ease-out);
+    transform 240ms var(--ease-drawer);
 }
 
 .settings-nav {
@@ -2461,6 +2462,11 @@ dialog.onboarding-dialog[open] {
   .wave::after,
   .wave i,
   .group,
+  .group button:first-child,
+  .take,
+  .border,
+  .primary,
+  .play,
   .disc,
   .canvas,
   input[type='checkbox'],
