@@ -15,10 +15,10 @@
     "@sekai-world/pixi-live2d-display-mulmotion": "^0.5.1",
     "lucide-vue-next": "^1.0.0",
     "pixi.js": "^7.4.3",
-    "vue": "^3.5.47"
+    "vue": "^3.5.48"
   },
   "devDependencies": {
-    "@vitejs/plugin-vue": "^6.1.1",
+    "@vitejs/plugin-vue": "^6.1.2",
     "adm-zip": "^0.6.1",
     "eslint": "^10.17.0",
     "typescript": "^5.8.3",
