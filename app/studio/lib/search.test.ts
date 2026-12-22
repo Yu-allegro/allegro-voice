@@ -303,3 +303,64 @@ it('keeps UTF-16 highlights aligned across emoji', () => {
     expect(parts.filter(p => p.hit).map(p => p.text)).toEqual([word])
   }
 })
+
+it('searches grouped holiday voices by aliases and filters by character/unit accurately', () => {
+  const xmasGroup = makeGroup({
+    key: 'holiday_2026_christmas',
+    title: '2026 圣诞节',
+    year: 2026,
+    targetCharacterId: 0,
+    isBirthday: false,
+    entries: [
+      makeEntry({
+        id: 7462,
+        characterId: 1,
+        characterName: '星乃 一歌',
+        unit: 'light_sound',
+        unitLabel: 'Leo/need',
+        speakerLabel: '星乃 一歌',
+        serif: 'イルミネーション綺麗だね',
+        voice: 'system_holiday_008_add2026_001',
+      }),
+      makeEntry({
+        id: 7483,
+        characterId: 21,
+        characterName: '初音 ミク',
+        unit: 'piapro',
+        unitLabel: 'VIRTUAL SINGER',
+        speakerLabel: '初音 ミク',
+        serif: 'メリークリスマス！',
+        voice: 'partvoice_20_021_piapro',
+      }),
+    ],
+  })
+  const data: CatalogData = {
+    status: {
+      mode: 'public',
+      ready: true,
+      dataVersion: '7.2.0.30',
+      assetVersion: '7.2.0.30',
+      appVersion: '7.2.0',
+      hasLocalServer: false,
+      localServerDir: '',
+      bundleCount: 0,
+    },
+    birthdayGroups: [],
+    otherGroups: [xmasGroup],
+    costumesByChar: {},
+  }
+  const index = buildCatalogSearchIndex(data)
+  const noFilter = { characterId: null, unit: null }
+  for (const query of ['圣诞', '2026 圣诞', 'christmas']) {
+    expect(groupMatches(index, xmasGroup, tokenizeQuery(query), noFilter)).toBe(true)
+  }
+  expect(groupMatches(index, xmasGroup, [], { characterId: 21, unit: null })).toBe(true)
+  expect(groupMatches(index, xmasGroup, [], { characterId: 5, unit: null })).toBe(false)
+  expect(groupMatches(index, xmasGroup, tokenizeQuery('christmas'), { characterId: 5, unit: null })).toBe(false)
+  expect(
+    searchFlatEntries(index, [xmasGroup], 'otherGroups', tokenizeQuery('christmas'), {
+      characterId: null,
+      unit: 'piapro',
+    }).map((h) => h.entry.id),
+  ).toEqual([7483])
+})

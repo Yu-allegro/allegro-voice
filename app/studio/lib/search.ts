@@ -354,6 +354,24 @@ export function tokenizeQuery(raw: string): string[] {
   return [...seen]
 }
 
+const EVENT_KEY_ALIASES: [string, string][] = [
+  ['christmas', '圣诞 圣诞节 クリスマス christmas xmas'],
+  ['halloween', '万圣 万圣节 ハロウィン halloween'],
+  ['april_fool', '愚人节 エイプリルフール april fool'],
+  ['new_year', '元旦 新年 正月 new year'],
+  ['tanabata', '七夕 tanabata'],
+  ['white_day', '白色情人节 ホワイトデー white day'],
+  ['valentine', '情人节 バレンタイン valentine'],
+  ['hinamatsuri', '女儿节 ひな祭り'],
+  ['setsubun', '节分 節分'],
+  ['year_end', '年末 跨年 大晦日'],
+  ['winter', '冬 冬季 winter'],
+  ['spring', '春 春季 spring'],
+  ['summer', '夏 夏季 summer'],
+  ['autumn', '秋 秋季 autumn'],
+  ['3rdaniv', '三周年 3周年 3rd anniversary'],
+]
+
 export function buildCatalogSearchIndex(data?: CatalogData): CatalogSearchIndex {
   const entryText = new Map<number, string>()
   const groupMetaText = new Map<string, string>()
@@ -361,11 +379,13 @@ export function buildCatalogSearchIndex(data?: CatalogData): CatalogSearchIndex 
 
   const allGroups = [...data.birthdayGroups, ...data.otherGroups]
   for (const g of allGroups) {
+    const eventAlias = EVENT_KEY_ALIASES.find(([needle]) => g.key.includes(needle))?.[1] ?? ''
     const meta = [
       g.title,
       g.key,
       g.year ? String(g.year) : '',
       g.isBirthday ? '生日 纪念 誕生日 記念日 birthday anniversary' : '日常 季节 主界面 home season',
+      eventAlias,
       CHARACTER_ALIASES[g.targetCharacterId] ?? '',
     ]
       .filter(Boolean)

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch, onUnmounted } from 'vue'
-import { LibraryBig, Heart, Search, X, Music2, SlidersHorizontal } from 'lucide-vue-next'
+import { LibraryBig, Heart, Search, X, Music2, SlidersHorizontal, Snowflake, Sun, Leaf, Flower2, Sparkles } from 'lucide-vue-next'
 import type { VoiceGroup, VoiceEntry, CatalogData } from './lib/types'
 import {
   UNIT_OPTIONS,
@@ -146,6 +146,15 @@ function onAvatarError(id: number) {
   failedAvatars.value = next
 }
 
+function groupIcon(g: VoiceGroup) {
+  if (g.key.includes('winter') || g.key.includes('christmas')) return Snowflake
+  if (g.key.includes('spring') || g.key.includes('hinamatsuri')) return Flower2
+  if (g.key.includes('summer')) return Sun
+  if (g.key.includes('autumn')) return Leaf
+  if (g.key.startsWith('holiday_') || g.key.startsWith('special_')) return Sparkles
+  return Music2
+}
+
 function changeTab(key: typeof tab.value) {
   tab.value = key
   if (list.value) list.value.scrollTop = 0
@@ -249,7 +258,7 @@ function resetFilters() {
                 draggable="false"
                 @error="onAvatarError(g.targetCharacterId)"
               />
-              <Music2 v-else />
+              <component :is="groupIcon(g)" v-else />
             </span
             ><span class="grouptext"
               ><b>
