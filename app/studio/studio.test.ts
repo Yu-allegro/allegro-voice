@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { characterAvatarUrl, themeFor } from './theme'
 import { useUpdates } from './updates'
+import { identifyLuma } from './videoColor'
+import { nextEntryIndex } from './lib/nav'
 import {
   ONBOARDING_STEP_COUNT,
   ONBOARDING_STORAGE_KEY,
@@ -110,5 +112,23 @@ describe('Studio onboarding state', () => {
     expect(clampOnboardingStep(1.8)).toBe(1)
     expect(clampOnboardingStep(99)).toBe(ONBOARDING_STEP_COUNT - 1)
     expect(clampOnboardingStep(Number.NaN)).toBe(0)
+  })
+})
+
+describe('Video luma identification and take navigation', () => {
+  it('identifies all four video color profiles within tolerance', () => {
+    expect(identifyLuma([0, 255, 54, 182, 18])).toBe('full709')
+    expect(identifyLuma([16, 235, 63, 173, 32])).toBe('limited709')
+    expect(identifyLuma([21, 230, 58, 178, 27])).toBe('limited709')
+    expect(identifyLuma([0, 255, 76, 150, 29])).toBe('full601')
+    expect(identifyLuma([16, 235, 81, 145, 41])).toBe('limited601')
+    expect(identifyLuma([22, 235, 63, 173, 32])).toBeUndefined()
+  })
+  it('wraps navigation cleanly even when active take is filtered out', () => {
+    expect(nextEntryIndex([], 1, 1)).toBe(-1)
+    expect(nextEntryIndex([10, 20, 30], 99, -1)).toBe(2)
+    expect(nextEntryIndex([10, 20, 30], 99, 1)).toBe(0)
+    expect(nextEntryIndex([10, 20, 30], 10, -1)).toBe(2)
+    expect(nextEntryIndex([10, 20, 30], 30, 1)).toBe(0)
   })
 })

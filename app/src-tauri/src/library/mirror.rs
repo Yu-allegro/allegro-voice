@@ -24,62 +24,40 @@ struct Index<'a> {
 
 fn project(bytes: &[u8], version: &str) -> Result<Entries> {
     let data: Index = serde_json::from_slice(bytes)?;
-    ensure!(
-        data.format == "sekai-bundle-index" && data.version == 1 && data.os == "android",
-        "无法识别镜像索引"
-    );
-    ensure!(
-        data.asset_version == version,
-        "镜像版本为 {}，当前需要 {version}，请稍后同步",
-        data.asset_version
-    );
-    ensure!(
-        data.names.len() == data.hashes.len() && data.names.len() == data.sizes.len(),
-        "镜像索引不完整"
-    );
+    ensure!(data.format == "sekai-bundle-index" && data.version == 1 && data.os == "android", "无法识别镜像索引");
+    ensure!(data.asset_version == version, "镜像版本为 {}，当前需要 {version}，请稍后同步", data.asset_version);
+    ensure!(data.names.len() == data.hashes.len() && data.names.len() == data.sizes.len(), "镜像索引不完整");
     let mut entries = HashMap::new();
     for ((name, hash), size) in data.names.into_iter().zip(data.hashes).zip(data.sizes) {
         if relevant(name) {
-            ensure!(
-                size > 0 && hash.len() == 32 && hash.bytes().all(|c| c.is_ascii_hexdigit()),
-                "镜像资源记录无效"
-            );
+            ensure!(size > 0 && hash.len() == 32 && hash.bytes().all(|c| c.is_ascii_hexdigit()), "镜像资源记录无效");
             entries.insert(name.to_owned(), (hash.to_owned(), size));
         }
     }
-    ensure!(
-        entries
-            .keys()
-            .any(|n| n.starts_with("sound/system_live2d/voice/"))
-            && entries.keys().any(|n| n.starts_with("live2d/model/")),
-        "镜像缺少语音或模型"
-    );
+    ensure!(entries.keys().any(|n| n.starts_with("sound/system_live2d/voice/")) && entries.keys().any(|n| n.starts_with("live2d/model/")), "镜像缺少语音或模型");
     Ok(entries)
 }
 
 // A mirrored texture bundle may be repacked. Check the container's own
 // length, excluding the optional four-byte wrapper, before caching anything.
-fn validate(bytes: &[u8], indexed: u64, background: bool) -> Result<()> {
+pub(super) fn validate_bundle(bytes: &[u8], expected: Option<u64>, allow_repack: bool) -> Result<()> {
     let wrapped = bytes.starts_with(&[16, 0, 0, 0]);
     let body = if wrapped { &bytes[4..] } else { bytes };
     let mut header = body[..body.len().min(128)].to_vec();
     if wrapped {
         super::unmask_header(&mut header)
     }
-    ensure!(header.starts_with(b"UnityFS\0"), "无法识别镜像资源包");
+    ensure!(header.starts_with(b"UnityFS\0"), "无法识别资源包");
     let mut fields = header.get(12..).context("资源头不完整")?;
     for _ in 0..2 {
-        let end = fields
-            .iter()
-            .position(|b| *b == 0)
-            .context("缺少资源版本")?;
+        let end = fields.iter().position(|b| *b == 0).context("缺少资源版本")?;
         fields = &fields[end + 1..];
     }
     let declared = u64::from_be_bytes(fields.get(..8).context("缺少资源长度")?.try_into()?);
     ensure!(
         declared == body.len() as u64
-            && (declared == indexed || (background && indexed.abs_diff(declared) <= 65536)),
-        "镜像资源包长度不匹配"
+            && expected.is_none_or(|sz| declared == sz || (allow_repack && sz.abs_diff(declared) <= 65536)),
+        "资源包长度不匹配"
     );
     Ok(())
 }
@@ -138,7 +116,7 @@ impl Mirror {
         );
         let limit = size + 5 + if background { 65536 } else { 0 };
         response.take(limit).read_to_end(&mut bytes)?;
-        validate(&bytes, *size, background)?;
+        validate_bundle(&bytes, Some(*size), background)?;
         Ok(bytes)
     }
 }
@@ -150,13 +128,14 @@ mod tests {
         let mut body = b"UnityFS\0\0\0\0\x085.x.x\x000.0.0\0".to_vec();
         let length = body.len() as u64 + 8;
         body.extend(length.to_be_bytes());
-        assert!(validate(&body, length + 12, false).is_err());
+        assert!(validate_bundle(&body, Some(length + 12), false).is_err());
         super::super::unmask_header(&mut body);
         let mut wrapped = vec![16, 0, 0, 0];
         wrapped.extend(body);
-        validate(&wrapped, length + 12, true)?;
+        validate_bundle(&wrapped, Some(length + 12), true)?;
+        validate_bundle(&wrapped, None, false)?;
         wrapped.pop();
-        assert!(validate(&wrapped, length + 12, true).is_err());
+        assert!(validate_bundle(&wrapped, Some(length + 12), true).is_err());
         Ok(())
     }
 

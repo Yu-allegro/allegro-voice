@@ -1,14 +1,16 @@
 import { expect, it, vi } from 'vitest'
 import type { PreparedEntry } from '../lib/types'
-import { straightAlpha } from '../alphaPass'
+import { straightAlpha } from './glPass'
 import { VoiceStageEngine } from './VoiceStageEngine'
 
 const fromURL = vi.hoisted(() => vi.fn())
 vi.mock('@pixi/unsafe-eval', () => ({}))
-vi.mock('pixi.js', () => ({ Texture: { fromURL } }))
+vi.mock('pixi.js', () => ({ Texture: { fromURL }, BaseTexture: undefined, MIPMAP_MODES: undefined, utils: undefined }))
 const from = vi.hoisted(() => vi.fn())
 vi.mock('@sekai-world/pixi-live2d-display-mulmotion/cubism4', () => ({
   Live2DModel: { from }, Live2DFactory: { findRuntime: () => undefined }, MotionPriority: { FORCE: 3 },
+  config: { LOG_LEVEL_ERROR: 2, logLevel: 1 },
+  CubismFramework: undefined, CubismShader_WebGL: undefined, LogLevel: undefined, MBToByte: undefined,
 }))
 
 it('recovers after a bad background and ignores its URL outside custom mode', async () => {
@@ -57,7 +59,7 @@ it('reuses the model, replaces decoded body and face slots and releases changed 
   from.mockResolvedValueOnce(first).mockResolvedValueOnce(second)
   const engine: VoiceStageEngine = Object.assign(Object.create(VoiceStageEngine.prototype), {
     loadSeq: 0, motionSeq: 0, loading: Promise.resolve(), stepAt: vi.fn(), applyVisualState: vi.fn(),
-    modelLayer: { addChild: vi.fn(), removeChild: vi.fn() },
+    modelLayer: { addChild: vi.fn(), removeChild: vi.fn() }, collectGpu: vi.fn(),
   })
   const entry = (id: number, modelUrl: string, expressionUrl?: string) =>
     ({ entry: { id }, modelUrl, motionUrl: 'body' + id, expressionUrl, lipSync: {} }) as PreparedEntry
@@ -85,16 +87,17 @@ it('flips rows and preserves straight transparent, translucent and opaque pixels
   expect([...bytes]).toEqual([0, 0, 0, 0, 128, 64, 255, 128, 20, 40, 60, 255])
 })
 
-const mockPass = vi.hoisted(() => vi.fn())
-vi.mock('../canvasPass', () => ({ canvasPass: mockPass }))
+const mockAlpha = vi.hoisted(() => vi.fn())
+vi.mock('./glPass', async (orig) => ({ ...await orig<typeof import('./glPass')>(), alphaPass: mockAlpha }))
 
 it.each(['lost', 'cancel', 'error'])('releases the alpha context on %s', async mode => {
   const close = vi.fn()
-  const gpu = {
-    getError: () => 0, NO_ERROR: 0, isContextLost: () => mode === 'lost', readPixels: vi.fn(),
-  }
-  mockPass.mockReturnValueOnce({ convert: vi.fn(), close, gl: gpu })
-  const gl = { ...gpu, isContextLost: () => false, drawingBufferWidth: 1, drawingBufferHeight: 1,
+  const read = vi.fn((_src: unknown, out: Uint8Array) => {
+    if (mode === 'lost') return false
+    out.set([128, 0, 0, 128]); return true
+  })
+  mockAlpha.mockReturnValueOnce({ read, close })
+  const gl = { isContextLost: () => false, getError: () => 0, NO_ERROR: 0, drawingBufferWidth: 1, drawingBufferHeight: 1,
     readPixels: vi.fn((...args: unknown[]) => (args[6] as Uint8Array).set([64, 0, 0, 128])) }
   const engine: VoiceStageEngine = Object.assign(Object.create(VoiceStageEngine.prototype), {
     app: { renderer: { gl }, view: {} }, resizeStage: vi.fn(), resizePreview: vi.fn(),
@@ -121,10 +124,9 @@ it('keeps just one alpha pass during a batch and restores preview on completion'
     app: { renderer: { gl }, view: {} }, resizeStage: vi.fn(), resizePreview: vi.fn(),
     stepAt: vi.fn(), restartMotionsAtZero: vi.fn(), renderFrame: vi.fn(),
   })
-  const close1 = vi.fn(), close2 = vi.fn(), convert = vi.fn()
-  mockPass.mockClear()
-  mockPass.mockReturnValueOnce({ gl, convert, close: close1 })
-    .mockReturnValueOnce({ gl, convert, close: close2 })
+  const close1 = vi.fn(), close2 = vi.fn(), read = vi.fn(() => true)
+  mockAlpha.mockClear()
+  mockAlpha.mockReturnValueOnce({ read, close: close1 }).mockReturnValueOnce({ read, close: close2 })
   const clip = () => engine.exportFrames({
     width: gl.drawingBufferWidth, height: 1, fps: 30, totalFrames: 2,
     lipSync: { rms: [], durationSec: 1, fps: 60 }, unpremultiplyAlpha: true,
@@ -133,8 +135,8 @@ it('keeps just one alpha pass during a batch and restores preview on completion'
   engine.beginBatch()
   await clip()
   await clip()
-  expect(mockPass).toHaveBeenCalledOnce()
-  expect(convert).toHaveBeenCalledTimes(4)
+  expect(mockAlpha).toHaveBeenCalledOnce()
+  expect(read).toHaveBeenCalledTimes(4)
   expect(close1).not.toHaveBeenCalled()
   expect(engine.renderFrame).not.toHaveBeenCalled()
   gl.drawingBufferWidth = 4

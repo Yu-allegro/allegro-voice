@@ -84,106 +84,52 @@ fn rank(rows: &mut [Measurement<MasterSource>], previous: &Value) {
 pub(super) fn masters(previous: &Value) -> Vec<Measurement<MasterSource>> {
     let mut rows = thread::scope(|scope| {
         let tasks = MasterSource::default().order().map(|source| {
-            scope.spawn(move || {
-                measure(source, || {
-                    let client = http_with_timeout(TIMEOUT)?;
-                    let version = source.version_for(&client, TIMEOUT)?;
-                    for key in ["dataVersion", "assetVersion"] {
-                        ensure!(
-                            text(&version, key)
-                                .split('.')
-                                .all(|s| s.parse::<u64>().is_ok()),
-                            "无效版本"
-                        );
-                    }
-                    let response = client
-                        .get(source.table_url("gameCharacters"))
-                        .send()?
-                        .error_for_status()?;
-                    let data: Vec<Value> = serde_json::from_reader(response.take(256 * 1024))?;
-                    ensure!(
-                        data.iter()
-                            .any(|row| row["id"] == 1 && row["givenName"].is_string()),
-                        "角色表无效"
-                    );
-                    Ok(version)
-                })
-            })
+            scope.spawn(move || measure(source, || {
+                let client = http_with_timeout(TIMEOUT)?;
+                let version = source.version_for(&client, TIMEOUT)?;
+                for key in ["dataVersion", "assetVersion"] {
+                    ensure!(text(&version, key).split('.').all(|s| s.parse::<u64>().is_ok()), "无效版本");
+                }
+                let data: Vec<Value> = serde_json::from_reader(client.get(source.table_url("gameCharacters")).send()?.error_for_status()?.take(256 * 1024))?;
+                ensure!(data.iter().any(|row| row["id"] == 1 && row["givenName"].is_string()), "角色表无效");
+                Ok(version)
+            }))
         });
-        tasks
-            .into_iter()
-            .filter_map(|task| task.join().ok())
-            .collect::<Vec<_>>()
+        tasks.into_iter().filter_map(|t| t.join().ok()).collect::<Vec<_>>()
     });
     rank(&mut rows, previous);
     rows
 }
-
 pub(super) fn winner(rows: &[Measurement<MasterSource>]) -> Result<(Value, MasterSource)> {
-    let row = rows
-        .iter()
-        .find(|r| r.error.is_none())
-        .context("主数据源均不可用或版本落后，请在「数据来源」重新测速，或使用本地快照")?;
+    let row = rows.iter().find(|r| r.error.is_none()).context("主数据源均不可用或版本落后，请在「数据来源」重新测速，或使用本地快照")?;
     Ok((row.version.clone(), row.source))
 }
-
 pub(super) fn order(rows: &[Measurement<MasterSource>], first: MasterSource) -> Vec<MasterSource> {
-    if rows.is_empty() {
-        return first.order().to_vec();
-    }
-    rows.iter()
-        .filter(|r| r.error.is_none())
-        .map(|r| r.source)
-        .collect()
+    if rows.is_empty() { first.order().to_vec() } else { rows.iter().filter(|r| r.error.is_none()).map(|r| r.source).collect() }
 }
-
 fn check_bundle(request: reqwest::blocking::RequestBuilder) -> Result<()> {
     let mut data = vec![0; 16 * 1024];
-    request
-        .header("Range", "bytes=0-16383")
-        .send()?
-        .error_for_status()?
-        .read_exact(&mut data)?;
-    let body = if data.starts_with(&[16, 0, 0, 0]) {
-        super::unmask_header(&mut data[4..]);
-        &data[4..]
-    } else {
-        &data[..]
-    };
+    request.header("Range", "bytes=0-16383").send()?.error_for_status()?.read_exact(&mut data)?;
+    let body = if data.starts_with(&[16, 0, 0, 0]) { super::unmask_header(&mut data[4..]); &data[4..] } else { &data[..] };
     ensure!(body.starts_with(b"UnityFS\0"), "无效资源包");
     Ok(())
 }
-
+fn parse_mirror_header(prefix: &[u8], av: &str) -> Result<()> {
+    let head = std::str::from_utf8(prefix)?.split_once(",\"names\"").context("资源索引无效")?.0;
+    let header: Value = serde_json::from_str(&format!("{head}}}"))?;
+    ensure!(header["format"] == "sekai-bundle-index" && header["version"] == 1 && header["os"] == "android", "无效镜像");
+    ensure!(header["assetVersion"] == av, "镜像版本不匹配");
+    Ok(())
+}
 fn test_asset(source: AssetSource, ver: &Value) -> Result<Value> {
     let av = segment(text(ver, "assetVersion")).context("缺少版本信息")?;
     let client = http_with_timeout(TIMEOUT)?;
     let request = match source {
-        AssetSource::Official => {
-            ensure!(!text(ver, "appHash").is_empty(), "缺少版本信息");
-            let remote = Remote::connect(client, ver)?;
-            remote.bundle_request(ver, SAMPLE)?
-        }
+        AssetSource::Official => { ensure!(!text(ver, "appHash").is_empty(), "缺少版本信息"); Remote::connect(client, ver)?.bundle_request(ver, SAMPLE)? }
         AssetSource::MoeSekai => {
             let mut prefix = Vec::new();
-            client
-                .get(format!("{}/index/android.json", mirror::BASE))
-                .header("Range", "bytes=0-2047")
-                .send()?
-                .error_for_status()?
-                .take(2048)
-                .read_to_end(&mut prefix)?;
-            let head = std::str::from_utf8(&prefix)?
-                .split_once(",\"names\"")
-                .context("资源索引无效")?
-                .0;
-            let header: Value = serde_json::from_str(&format!("{head}}}"))?;
-            ensure!(
-                header["format"] == "sekai-bundle-index"
-                    && header["version"] == 1
-                    && header["os"] == "android",
-                "无效镜像"
-            );
-            ensure!(header["assetVersion"] == av, "镜像版本不匹配");
+            client.get(format!("{}/index/android.json", mirror::BASE)).header("Range", "bytes=0-2047").send()?.error_for_status()?.take(2048).read_to_end(&mut prefix)?;
+            parse_mirror_header(&prefix, av)?;
             client.get(format!("{}/android/{SAMPLE}", mirror::BASE))
         }
         AssetSource::Auto => unreachable!(),
@@ -252,5 +198,38 @@ pub(super) struct Activity {
 impl Activity {
     pub fn info(&self) -> Value {
         json!({"tables":self.tables,"index":self.index,"lastDownload":*self.last_download.acquire()})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rank_prefers_newest_then_fastest() {
+        let m = |source, dv: &str, av: &str, ms: u64, err: Option<&str>| Measurement {
+            source,
+            ms: err.is_none().then_some(ms),
+            error: err.map(str::to_owned),
+            version: json!({"dataVersion": dv, "assetVersion": av}),
+            elapsed: Duration::from_millis(ms),
+        };
+        let mut rows = vec![
+            m(MasterSource::MoeSekai, "7.2.0.10", "7.2.0.10", 50, None),
+            m(MasterSource::Haruki, "7.2.0.11", "7.2.0.10", 300, None),
+            m(MasterSource::GitHub, "7.2.0.11", "7.2.0.10", 120, None),
+            m(MasterSource::Kotori, "7.2.0.11", "7.2.0.10", 20, Some("超时")),
+        ];
+        rank(&mut rows, &json!({"dataVersion": "7.2.0.9", "assetVersion": "7.2.0.9"}));
+        assert_eq!(rows[0].source, MasterSource::GitHub);
+        assert_eq!(rows[1].source, MasterSource::Haruki);
+        assert_eq!(rows[2].error.as_deref(), Some("超时"));
+        assert_eq!(rows[3].error.as_deref(), Some("版本落后"));
+    }
+    #[test]
+    fn mirror_header_validation() {
+        let ok = br#"{"format":"sekai-bundle-index","version":1,"assetVersion":"7.2.0","os":"android","names":["a"]}"#;
+        assert!(parse_mirror_header(ok, "7.2.0").is_ok());
+        assert!(parse_mirror_header(ok, "7.1.0").is_err());
+        assert!(parse_mirror_header(b"{broken", "7.2.0").is_err());
     }
 }

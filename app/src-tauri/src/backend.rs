@@ -11,57 +11,26 @@ use tauri::Manager;
 use windows_sys::Win32::System::JobObjects::*;
 // The last job handle closing also stops FFmpeg if the preview exits unexpectedly.
 pub fn supervise(child: &Child) -> std::io::Result<OwnedHandle> {
-    // SAFETY: CreateJobObjectW returns a new handle. Both handles outlive the calls,
-    // and the length passed to Windows matches the initialized limit structure.
     unsafe {
         let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if raw.is_null() {
-            return Err(std::io::Error::last_os_error());
-        }
+        if raw.is_null() { return Err(std::io::Error::last_os_error()); }
         let job = OwnedHandle::from_raw_handle(raw);
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if SetInformationJobObject(
-            raw,
-            JobObjectExtendedLimitInformation,
-            std::ptr::from_ref(&limits).cast(),
-            size_of_val(&limits) as u32,
-        ) == 0
-            || AssignProcessToJobObject(raw, child.as_raw_handle()) == 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
+        if SetInformationJobObject(raw, JobObjectExtendedLimitInformation, std::ptr::from_ref(&limits).cast(), size_of_val(&limits) as u32) == 0
+            || AssignProcessToJobObject(raw, child.as_raw_handle()) == 0 { return Err(std::io::Error::last_os_error()); }
         Ok(job)
     }
 }
-
 #[derive(Default)]
-pub struct Backend {
-    catalog: Mutex<Option<Arc<Library>>>,
-    load: Mutex<()>,
-    cache: std::sync::RwLock<()>,
-}
+pub struct Backend { catalog: Mutex<Option<Arc<Library>>>, load: Mutex<()>, cache: std::sync::RwLock<()> }
 impl Paths {
     pub fn check_output(&self, dir: &Path) -> Result<()> {
         let cfg = self.load().map_err(anyhow::Error::msg)?;
-        let base = if cfg.output_dir.is_empty() {
-            self.output.clone()
-        } else {
-            cfg.output_dir.into()
-        };
-        ensure!(
-            base.is_absolute()
-                && dir.starts_with(&base)
-                && !dir
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir)),
-            "请在设置中选择导出目录"
-        );
+        let base = if cfg.output_dir.is_empty() { self.output.clone() } else { cfg.output_dir.into() };
+        ensure!(base.is_absolute() && dir.starts_with(&base) && !dir.components().any(|c| matches!(c, std::path::Component::ParentDir)), "请在设置中选择导出目录");
         std::fs::create_dir_all(dir)?;
-        ensure!(
-            dir.canonicalize()?.starts_with(base.canonicalize()?),
-            "导出路径无效"
-        );
+        ensure!(dir.canonicalize()?.starts_with(base.canonicalize()?), "导出路径无效");
         Ok(())
     }
 }
@@ -134,7 +103,7 @@ fn dispatch(app: &tauri::AppHandle, op: &str, args: Value) -> Result<Value> {
     };
     let current = backend.catalog.acquire().clone();
     let lib = match current {
-        Some(lib) if !matches!(op, "sync" | "reload" | "import") => lib,
+        Some(lib) if !matches!(op, "sync" | "import") => lib,
         _ => {
             // Only publishers serialize. Readers continue using the previous snapshot.
             let _load = backend.load.acquire();
@@ -151,7 +120,7 @@ fn dispatch(app: &tauri::AppHandle, op: &str, args: Value) -> Result<Value> {
                     .find(|p| p.join("master").is_dir())
                     .context("找不到旧版资源目录")?;
                 Arc::new(crate::library::import_resources(&path, &dir)?)
-            } else if let Some(lib) = current.filter(|_| !matches!(op, "sync" | "reload")) {
+            } else if let Some(lib) = current.filter(|_| op != "sync") {
                 lib
             } else {
                 Arc::new(Library::load_with_source(
@@ -167,7 +136,8 @@ fn dispatch(app: &tauri::AppHandle, op: &str, args: Value) -> Result<Value> {
         }
     };
     match op {
-        "catalog" | "import" | "sync" | "reload" => {
+        "status" => Ok(lib.status(&cfg.local_server_dir, export::ffmpeg(&cfg.ffmpeg_path))),
+        "catalog" | "import" | "sync" => {
             let mut cat = lib.catalog.clone();
             cat["status"] = lib.status(&cfg.local_server_dir, export::ffmpeg(&cfg.ffmpeg_path));
             if op == "import" {
@@ -243,97 +213,45 @@ struct Asset {
 fn read_asset(root: &Path, raw: &str, previous: Option<&str>) -> Result<Asset> {
     use std::{io::Read, os::windows::fs::MetadataExt};
     let name = percent_encoding::percent_decode_str(raw).decode_utf8()?;
-    ensure!(
-        !name.contains(['\\', ':'])
-            && name
-                .split('/')
-                .all(|v| !v.is_empty() && v != ".." && v != "."),
-        "非法文件路径"
-    );
+    ensure!(!name.contains(['\\', ':']) && name.split('/').all(|v| !v.is_empty() && v != ".." && v != "."), "非法文件路径");
     let path = root.join(&*name).canonicalize()?;
     ensure!(path.starts_with(root.canonicalize()?), "非法路径");
-    let kind = match path.extension().and_then(|s| s.to_str()) {
-        Some("json") => "application/json",
-        Some("png") => "image/png",
-        Some("wav") => "audio/wav",
-        Some("moc3") => "application/octet-stream",
-        _ => bail!("无效资源"),
+    let mime = match path.extension().and_then(|s| s.to_str()) {
+        Some("json") => "application/json", Some("png") => "image/png", Some("wav") => "audio/wav", Some("moc3") => "application/octet-stream", _ => bail!("无效资源"),
     };
     let mut file = std::fs::File::open(path)?;
     let meta = file.metadata()?;
-    let tag = format!(
-        "W/\"{:x}-{:x}-{:x}\"",
-        meta.creation_time(),
-        meta.last_write_time(),
-        meta.len()
-    );
-    let bytes = if previous == Some(&tag) {
-        None
-    } else {
-        let mut buf = Vec::with_capacity(meta.len() as usize);
-        file.read_to_end(&mut buf)?;
-        Some(buf)
-    };
-    Ok(Asset {
-        mime: kind,
-        tag,
-        bytes,
-    })
+    let tag = format!("W/\"{:x}-{:x}-{:x}\"", meta.creation_time(), meta.last_write_time(), meta.len());
+    let bytes = if previous == Some(&tag) { None } else { let mut buf = Vec::with_capacity(meta.len() as usize); file.read_to_end(&mut buf)?; Some(buf) };
+    Ok(Asset { mime, tag, bytes })
 }
 #[test]
 fn revalidate_repaired_asset() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let root = temp.path();
-    let path = root.join("a.png");
+    let (root, path) = (temp.path(), temp.path().join("a.png"));
     crate::atomic(&path, b"old")?;
     let old = read_asset(root, "a.png", None)?;
     assert!(read_asset(root, "a.png", Some(&old.tag))?.bytes.is_none());
     crate::atomic(&path, b"repaired")?;
-    assert_eq!(
-        read_asset(root, "a.png", Some(&old.tag))?.bytes.unwrap(),
-        b"repaired"
-    );
+    assert_eq!(read_asset(root, "a.png", Some(&old.tag))?.bytes.unwrap(), b"repaired");
     assert!(read_asset(root, "%2e%2e/a.png", None).is_err());
     Ok(())
 }
-pub fn asset(
-    ctx: tauri::UriSchemeContext<'_, tauri::Wry>,
-    req: tauri::http::Request<Vec<u8>>,
-    responder: tauri::UriSchemeResponder,
-) {
-    let root = ctx
-        .app_handle()
-        .state::<Paths>()
-        .data
-        .join("data-cache/unpacked");
+pub fn asset(ctx: tauri::UriSchemeContext<'_, tauri::Wry>, req: tauri::http::Request<Vec<u8>>, responder: tauri::UriSchemeResponder) {
+    let handle = ctx.app_handle().clone();
+    let root = handle.state::<Paths>().data.join("data-cache/unpacked");
     tauri::async_runtime::spawn_blocking(move || {
-        let origin = match req.headers().get("Origin").and_then(|v| v.to_str().ok()) {
-            Some("https://tauri.localhost") => "https://tauri.localhost",
-            _ => "http://tauri.localhost",
-        };
-        let res = tauri::http::Response::builder()
-            .header("Access-Control-Allow-Origin", origin)
-            .header("Vary", "Origin")
-            // Paths hash names, not contents. Repaired assets can reuse the same URL.
-            .header("Cache-Control", "private, no-cache")
-            .header("X-Content-Type-Options", "nosniff");
-        let previous = req
-            .headers()
-            .get("If-None-Match")
-            .and_then(|v| v.to_str().ok());
-        responder.respond(
-            match read_asset(&root, req.uri().path().trim_start_matches('/'), previous) {
-                Ok(asset) => {
-                    let res = res
-                        .header("Content-Type", asset.mime)
-                        .header("ETag", asset.tag);
-                    match asset.bytes {
-                        Some(bytes) => res.body(bytes).unwrap(),
-                        None => res.status(304).body(Vec::new()).unwrap(),
-                    }
-                }
-                Err(_) => res.status(404).body(Vec::new()).unwrap(),
-            },
-        );
+        let backend = handle.state::<Backend>();
+        let _read = backend.cache.read().unwrap_or_else(|e| e.into_inner());
+        let origin = match req.headers().get("Origin").and_then(|v| v.to_str().ok()) { Some("https://tauri.localhost") => "https://tauri.localhost", _ => "http://tauri.localhost" };
+        let res = tauri::http::Response::builder().header("Access-Control-Allow-Origin", origin).header("Vary", "Origin").header("Cache-Control", "no-store").header("X-Content-Type-Options", "nosniff");
+        let previous = req.headers().get("If-None-Match").and_then(|v| v.to_str().ok());
+        responder.respond(match read_asset(&root, req.uri().path().trim_start_matches('/'), previous) {
+            Ok(asset) => {
+                let res = res.header("Content-Type", asset.mime).header("ETag", asset.tag);
+                match asset.bytes { Some(bytes) => res.body(bytes).unwrap(), None => res.status(304).body(Vec::new()).unwrap() }
+            }
+            Err(_) => res.status(404).body(Vec::new()).unwrap(),
+        });
     });
 }

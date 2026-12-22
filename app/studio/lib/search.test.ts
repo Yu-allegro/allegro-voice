@@ -277,6 +277,15 @@ describe('Studio search engine', () => {
     expect(chars.find((c) => c.id === 19)?.label).toBe('東雲 絵名')
   })
 
+  it('matches group keyword + filter consistently across sidebar count and flat search', () => {
+    const data = makeCatalog()
+    const index = buildCatalogSearchIndex(data)
+    const g = data.birthdayGroups[0]
+    expect(countGroupEntryMatches(index, g, tokenizeQuery('誕生日'), { characterId: 19, unit: null })).toBe(1)
+    expect(countGroupEntryMatches(index, g, tokenizeQuery('誕生日'), { characterId: null, unit: 'school_refusal' })).toBe(2)
+    expect(countGroupEntryMatches(index, g, tokenizeQuery('誕生日'), emptyFilters)).toBe(0)
+  })
+
   it('slices highlight segments accurately across kanji, kana, and merged overlaps', () => {
     expect(highlightSegments('東雲 絵名', tokenizeQuery('东云'))).toEqual([
       { text: '東雲', hit: true },

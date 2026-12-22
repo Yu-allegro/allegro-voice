@@ -50,7 +50,9 @@ async function checkSettings() {
     return found
   }
   button('button[aria-label="数据来源"]').click()
-  await nextTick()
+  const dlgDeadline = performance.now() + 2000
+  while (!document.querySelectorAll('input[name="masterMode"]').length && performance.now() < dlgDeadline)
+    await new Promise(resolve => setTimeout(resolve, 20))
   const modes = document.querySelectorAll<HTMLInputElement>('input[name="masterMode"]')
   if (modes.length !== 2 || !modes[0].checked) throw Error('Automatic source mode missing')
   modes[1].click()
@@ -70,7 +72,9 @@ async function checkSettings() {
   button('.settings-nav button:last-child').click()
   await nextTick()
   button('.identity button:last-child').click()
-  await nextTick()
+  const licDeadline = performance.now() + 2000
+  while (!document.querySelector('.licenses pre')?.textContent?.includes('MIT License') && performance.now() < licDeadline)
+    await new Promise(resolve => setTimeout(resolve, 20))
   if (!document.querySelector('.licenses pre')?.textContent?.includes('MIT License'))
     throw Error('Missing application license')
   button('.settings-nav button:nth-child(2)').click()
@@ -103,6 +107,74 @@ export async function test(
     softwareRendering: info.softwareRendering,
   }
   if (!document.querySelector('.studio .stage')) throw Error('Vue did not mount')
+  if (info.smokeBrowse) {
+    let consoleErrors = 0
+    const origError = console.error
+    console.error = (...args: unknown[]) => { consoleErrors++; origError(...args) }
+    const onErr = () => { consoleErrors++ }
+    window.addEventListener('error', onErr)
+    window.addEventListener('unhandledrejection', onErr)
+    try {
+      if (!cat.status.ready) throw Error('No cached library for browse benchmark')
+      const all = [...cat.birthdayGroups, ...cat.otherGroups]
+      const cachedEntries: { group: VoiceGroup; id: number; characterId: number; model: string }[] = []
+      const modelsByChar = new Map<number, Set<string>>()
+      for (const g of all) {
+        const ids = new Set(await call<number[]>('cache', { groupKey: g.key }).catch(() => []))
+        for (const e of g.entries) {
+          if (!ids.has(e.id)) continue
+          let set = modelsByChar.get(e.characterId)
+          if (!set) modelsByChar.set(e.characterId, (set = new Set()))
+          set.add(e.modelBundleName)
+          cachedEntries.push({ group: g, id: e.id, characterId: e.characterId, model: e.modelBundleName })
+        }
+      }
+      const picks: typeof cachedEntries = []
+      const multi = cachedEntries.find(e => (modelsByChar.get(e.characterId)?.size ?? 0) >= 2)
+      if (multi) picks.push(multi)
+      for (const e of cachedEntries) {
+        if (picks.length >= 5) break
+        if (!picks.some(p => p.characterId === e.characterId)) picks.push(e)
+      }
+      if (!picks.length) throw Error('No cached entries found')
+      player.audio.muted = true
+      for (const pick of picks) await choose(pick.group, false, pick.id)
+      const swapPick = picks.find(p => (modelsByChar.get(p.characterId)?.size ?? 0) >= 2) ?? picks[0]
+      await choose(swapPick.group, false, swapPick.id)
+      const swapEntry = player.item.value?.entry
+      let costumeSwitches = 0
+      if (swapEntry) {
+        const alternates = [...(modelsByChar.get(swapEntry.characterId) ?? [])].filter(m => m !== swapEntry.modelBundleName)
+        for (const bundle of alternates.slice(0, 2)) {
+          await player.load(swapEntry, bundle, false)
+          costumeSwitches++
+        }
+        if (alternates.length) {
+          await player.load(swapEntry, '', false)
+          costumeSwitches++
+        }
+      }
+      await player.toggle()
+      const dl = performance.now() + 2000
+      while (player.audio.currentTime < 0.8 && !player.audio.ended && performance.now() < dl)
+        await new Promise(r => setTimeout(r, 50))
+      const engine = player.engine.value
+      if (engine) {
+        await engine.seekTo(0.05)
+        await engine.seekTo(0.5)
+        await engine.seekTo(0.2)
+      }
+      player.stop()
+      await new Promise(r => setTimeout(r, 1000))
+      return invoke('smoke_result', {
+        report: { ...report, browseCount: picks.length, costumeSwitches, played: player.audio.currentTime, consoleErrors },
+      })
+    } finally {
+      console.error = origError
+      window.removeEventListener('error', onErr)
+      window.removeEventListener('unhandledrejection', onErr)
+    }
+  }
   if ((info.smokeImport || info.smokeGroup || info.smokeColor || info.smokeBench || info.smokeStress) && !cat.status.ready)
     throw Error('No test library available')
   if (!info.smokeBench) await checkSettings()

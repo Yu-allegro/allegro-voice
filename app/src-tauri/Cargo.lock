@@ -37,7 +37,6 @@ dependencies = [
  "base64 0.23.1",
  "cbc",
  "cridecoder",
- "getrandom 0.4.4",
  "hound",
  "percent-encoding",
  "regex",

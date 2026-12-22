@@ -43,82 +43,27 @@ fn filename(version: &str) -> String {
 fn select(releases: &[Value], current: &Version) -> Result<Option<Update>> {
     let mut best = None;
     for release in releases {
-        if release["draft"] != false {
-            continue;
-        }
-        let Some(tag) = release["tag_name"]
-            .as_str()
-            .and_then(|t| t.strip_prefix('v'))
-        else {
-            continue;
-        };
-        let Ok(v) = Version::parse(tag) else {
-            continue;
-        };
-        if v.major != 2
-            || !v.build.is_empty()
-            || v <= *current
-            || (current.pre.is_empty() && (!v.pre.is_empty() || release["prerelease"] == true))
-        {
-            continue;
-        }
+        if release["draft"] != false { continue; }
+        let Some(tag) = release["tag_name"].as_str().and_then(|t| t.strip_prefix('v')) else { continue; };
+        let Ok(v) = Version::parse(tag) else { continue; };
+        if v.major != 2 || !v.build.is_empty() || v <= *current || (current.pre.is_empty() && (!v.pre.is_empty() || release["prerelease"] == true)) { continue; }
         let name = filename(tag);
-        if let Some(asset) = release["assets"].as_array().and_then(|list| {
-            list.iter()
-                .find(|a| a["name"] == name && a["state"] == "uploaded")
-        }) {
-            if best.as_ref().is_none_or(|(last, _, _)| &v > last) {
-                best = Some((v, asset, release))
-            }
+        if let Some(asset) = release["assets"].as_array().and_then(|l| l.iter().find(|a| a["name"] == name && a["state"] == "uploaded")) {
+            if best.as_ref().is_none_or(|(last, _, _)| &v > last) { best = Some((v, asset, release)) }
         }
     }
-    let Some((version, asset, release)) = best else {
-        return Ok(None);
-    };
-    let digest = asset["digest"]
-        .as_str()
-        .and_then(|s| s.strip_prefix("sha256:"))
-        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .context("新版缺少 SHA-256 校验信息")?;
-    let size = asset["size"]
-        .as_u64()
-        .filter(|n| (1..=MAX_BYTES).contains(n))
-        .context("更新包大小异常")?;
-    Ok(Some(Update {
-        version: version.to_string(),
-        size,
-        digest: digest.to_ascii_lowercase(),
-        notes: crate::text(release, "body").chars().take(3000).collect(),
-    }))
+    let Some((version, asset, release)) = best else { return Ok(None); };
+    let digest = asset["digest"].as_str().and_then(|s| s.strip_prefix("sha256:")).filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).context("新版缺少 SHA-256 校验信息")?;
+    let size = asset["size"].as_u64().filter(|n| (1..=MAX_BYTES).contains(n)).context("更新包大小异常")?;
+    Ok(Some(Update { version: version.to_string(), size, digest: digest.to_ascii_lowercase(), notes: crate::text(release, "body").chars().take(3000).collect() }))
 }
 fn client() -> Result<Client> {
-    Ok(Client::builder()
-        .user_agent(concat!("AllegroVoice-Studio/", env!("CARGO_PKG_VERSION")))
-        .https_only(true)
-        .connect_timeout(Duration::from_secs(10))
-        // blocking::Response::read applies this timeout per read, including
-        // when a slow but progressing download exceeds it in total.
-        .timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() < 5
-                && attempt.url().scheme() == "https"
-                && matches!(
-                    attempt.url().host_str(),
-                    Some(
-                        "github.com"
-                            | "cnb.cool"
-                            | "asset.cnb.cool"
-                            | "release-assets.githubusercontent.com"
-                            | "objects.githubusercontent.com"
-                    )
-                )
-            {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }))
-        .build()?)
+    Ok(Client::builder().user_agent(concat!("AllegroVoice-Studio/", env!("CARGO_PKG_VERSION")))
+        .https_only(true).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::custom(|a| {
+            let ok = a.previous().len() < 5 && a.url().scheme() == "https" && matches!(a.url().host_str(), Some("github.com" | "cnb.cool" | "asset.cnb.cool" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com"));
+            if ok { a.follow() } else { a.stop() }
+        })).build()?)
 }
 fn check_status(status: reqwest::StatusCode) -> Result<()> {
     if matches!(status.as_u16(), 403 | 429) {
@@ -154,15 +99,11 @@ fn mirror_latest(client: &Client, repo: &str, key: &str) -> Result<Option<Update
 }
 fn latest(client: &Client) -> Result<Option<Update>> {
     if let (Some(repo), Some(key)) = (MIRROR, KEY) {
-        match mirror_latest(client, repo, key) {
-            Ok(Some(update)) => return Ok(Some(update)),
-            // GitHub can be ahead while the mirror is syncing.
-            Ok(None) => return Ok(github_latest(client).unwrap_or(None)),
-            Err(error) => {
-                return github_latest(client)
-                    .with_context(|| format!("CNB 检查失败 ({error})，GitHub 也无法检查更新"))
-            }
-        }
+        return match mirror_latest(client, repo, key) {
+            Ok(update) => Ok(update),
+            Err(error) => github_latest(client)
+                .with_context(|| format!("CNB 检查失败 ({error})，GitHub 也无法检查更新")),
+        };
     }
     github_latest(client)
 }
@@ -178,17 +119,13 @@ fn github_latest(client: &Client) -> Result<Option<Update>> {
     let releases: Vec<Value> = serde_json::from_reader(response.take(8 * 1024 * 1024))?;
     select(&releases, &Version::parse(CURRENT)?)
 }
-fn verified(
+fn hash_stream(
     mut stream: impl Read,
-    release: &Update,
-    dir: &Path,
-    mut report: impl FnMut(u64),
-) -> Result<NamedTempFile> {
-    let mut last = std::time::Instant::now();
-    let mut tmp =
-        NamedTempFile::new_in(dir).context("程序目录不可写，请将 Studio 放在可写目录后重试")?;
+    max_bytes: u64,
+    mut sink: impl FnMut(&[u8], u64) -> Result<()>,
+) -> Result<(u64, String)> {
     let mut sha = Sha256::new();
-    let mut bytes = 0;
+    let mut bytes = 0u64;
     let mut buf = [0u8; 65536];
     loop {
         let n = stream.read(&mut buf)?;
@@ -196,104 +133,73 @@ fn verified(
             break;
         }
         bytes += n as u64;
-        ensure!(bytes <= release.size, "更新包超过预期大小");
+        ensure!(bytes <= max_bytes, "文件超过预期大小");
         sha.update(&buf[..n]);
-        tmp.write_all(&buf[..n])?;
-        if bytes == release.size || last.elapsed() >= Duration::from_millis(150) {
-            report(bytes);
+        sink(&buf[..n], bytes)?;
+    }
+    Ok((bytes, hex_lower(sha.finalize())))
+}
+fn verified(
+    stream: impl Read,
+    release: &Update,
+    dir: &Path,
+    mut report: impl FnMut(u64),
+) -> Result<NamedTempFile> {
+    let mut last = std::time::Instant::now();
+    let mut tmp =
+        NamedTempFile::new_in(dir).context("程序目录不可写，请将 Studio 放在可写目录后重试")?;
+    let (bytes, digest) = hash_stream(stream, release.size, |chunk, total| {
+        tmp.write_all(chunk)?;
+        if total == release.size || last.elapsed() >= Duration::from_millis(150) {
+            report(total);
             last = std::time::Instant::now();
         }
-    }
-    ensure!(
-        bytes == release.size && hex_lower(sha.finalize()) == release.digest,
-        "更新包校验失败，已保留当前版本"
-    );
+        Ok(())
+    })?;
+    ensure!(bytes == release.size && digest == release.digest, "更新包校验失败，已保留当前版本");
     tmp.as_file().sync_all()?;
     Ok(tmp)
 }
 
 // Windows allows renaming a running executable. Keep the original in a
 // separate directory and restore it if either the move or launch fails.
-fn replace(
-    exe: &Path,
-    tmp: NamedTempFile,
-    launch: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> Result<()> {
+fn replace(exe: &Path, tmp: NamedTempFile, launch: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<()> {
     let dir = exe.parent().context("无法确定安装位置")?;
-    let backup_dir = tempfile::Builder::new()
-        .prefix(&format!("Studio-backup-{CURRENT}-"))
-        .tempdir_in(dir)?
-        .keep();
+    let backup_dir = tempfile::Builder::new().prefix(&format!("Studio-backup-{CURRENT}-")).tempdir_in(dir)?.keep();
     let backup = backup_dir.join("AllegroVoice.exe");
     fs::rename(exe, &backup).context("无法移动旧版本，请检查文件权限")?;
-    if let Ok(hash) = backup_digest(&backup) {
-        let _ = fs::write(backup_dir.join(".studio-backup"), hash);
-    }
-    let installed = tmp.into_temp_path().persist_noclobber(exe);
-    if let Err(err) = installed {
-        if !exe.exists() {
-            fs::rename(&backup, exe)
-                .with_context(|| format!("请从 {} 启动旧版本", backup.display()))?;
-        }
+    if let Ok(hash) = backup_digest(&backup) { let _ = fs::write(backup_dir.join(".studio-backup"), hash); }
+    if let Err(err) = tmp.into_temp_path().persist_noclobber(exe) {
+        if !exe.exists() { fs::rename(&backup, exe).with_context(|| format!("请从 {} 启动旧版本", backup.display()))?; }
         bail!("安装失败，旧版本已保留。{err}");
     }
     if let Err(err) = launch(exe) {
-        fs::rename(exe, backup_dir.join("failed.bin"))
-            .and_then(|_| fs::rename(&backup, exe))
-            .with_context(|| format!("请从 {} 启动旧版本", backup.display()))?;
+        fs::rename(exe, backup_dir.join("failed.bin")).and_then(|_| fs::rename(&backup, exe)).with_context(|| format!("请从 {} 启动旧版本", backup.display()))?;
         bail!("启动失败，已恢复旧版本。{err}")
     }
     Ok(())
 }
-// Keep only backups made by this updater. Never recursively delete a
-// directory, or discard a file replaced by the user after installation.
 fn backup_digest(exe: &Path) -> Result<String> {
-    let mut file = fs::File::open(exe)?;
+    let file = fs::File::open(exe)?;
     ensure!(file.metadata()?.len() <= MAX_BYTES, "备份文件过大");
-    let mut sha = Sha256::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        sha.update(&buf[..n]);
-    }
-    Ok(hex_lower(sha.finalize()))
+    Ok(hash_stream(file, MAX_BYTES, |_, _| Ok(()))?.1)
 }
 fn prune(dir: &Path) -> Result<()> {
     use std::os::windows::fs::MetadataExt;
     let mut backups = vec![];
     for entry in fs::read_dir(dir)?.flatten() {
         let path = entry.path();
-        if !entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with("Studio-backup-2.")
-        {
-            continue;
-        }
-        let marker = path.join(".studio-backup");
-        let exe = path.join("AllegroVoice.exe");
-        if [&path, &marker, &exe].iter().any(|p| {
-            !p.symlink_metadata()
-                .is_ok_and(|m| m.file_attributes() & 0x400 == 0)
-        }) {
-            continue;
-        }
+        if !entry.file_name().to_string_lossy().starts_with("Studio-backup-2.") { continue; }
+        let (marker, exe) = (path.join(".studio-backup"), path.join("AllegroVoice.exe"));
+        if [&path, &marker, &exe].iter().any(|p| !p.symlink_metadata().is_ok_and(|m| m.file_attributes() & 0x400 == 0)) { continue; }
         let meta = marker.metadata()?;
-        if meta.len() == 64 && exe.is_file() {
-            backups.push((meta.modified()?, path));
-        }
+        if meta.len() == 64 && exe.is_file() { backups.push((meta.modified()?, path)); }
     }
     backups.sort_unstable_by(|a, b| b.cmp(a));
     for (_, path) in backups.into_iter().skip(2) {
-        let marker = path.join(".studio-backup");
-        let exe = path.join("AllegroVoice.exe");
+        let (marker, exe) = (path.join(".studio-backup"), path.join("AllegroVoice.exe"));
         if backup_digest(&exe)? == fs::read_to_string(&marker)? {
-            fs::remove_file(exe)?;
-            fs::remove_file(marker)?;
-            let _ = fs::remove_dir(path);
+            fs::remove_file(exe)?; fs::remove_file(marker)?; let _ = fs::remove_dir(path);
         }
     }
     Ok(())
@@ -487,7 +393,10 @@ mod tests {
             let mut tmp = NamedTempFile::new_in(dir)?;
             std::io::copy(&mut fs::File::open(&this)?, &mut tmp)?;
             replace(&this, tmp, |new| {
+                use std::os::windows::process::CommandExt;
+                use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
                 let status = Command::new(new)
+                    .creation_flags(CREATE_NO_WINDOW)
                     .args(["--exact", "update::tests::versions_and_channels"])
                     .status()?;
                 if !status.success() {
@@ -501,7 +410,10 @@ mod tests {
         let copy = temp.path().join("studio-replace-fixture.exe");
         fs::write(temp.path().join("fixture"), b"fixture")?;
         fs::copy(&this, &copy)?;
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
         let status = Command::new(&copy)
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["--exact", "update::tests::replace_running_copy"])
             .status()?;
         assert!(status.success());

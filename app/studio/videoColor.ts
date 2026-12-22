@@ -9,7 +9,7 @@ const profiles: Record<VideoColor, number[]> = {
   full601: [0, 255, 76, 150, 29],
   limited601: [16, 235, 81, 145, 41],
 }
-function identifyLuma(values: number[]) {
+export function identifyLuma(values: number[]) {
   return (Object.keys(profiles) as VideoColor[]).find((key) =>
     profiles[key].every((expected, i) => Math.abs(values[i] - expected) <= 5),
   )

@@ -1,5 +1,5 @@
 import type { AppInfo, AppConfig, CatalogData, PreparedEntry, ExportFormat } from './lib/types'
-import { limitedPass } from './limitedPass'
+import { limitedPass } from './stage/glPass'
 import { canvasColor, type VideoColor } from './videoColor'
 import { canvasCodec } from './stage/canvasEncoder'
 import { sharedFrames } from './stage/rawFrames'
@@ -25,6 +25,7 @@ export type Info = AppInfo & {
   smokeColor: boolean
   smokeBench: boolean
   smokeStress: boolean
+  smokeBrowse: boolean
   stressCount: number
   checkpoint: Checkpoint | null
 }

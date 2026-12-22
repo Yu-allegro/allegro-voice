@@ -89,17 +89,17 @@ fn software_rendering() -> bool {
     env::args_os().any(|arg| arg == "--software-rendering")
 }
 
+fn smoke_env(smoke: bool, name: &str) -> bool { smoke && env::var(name).as_deref() == Ok("1") }
 #[tauri::command]
 fn app_info(paths: State<Paths>) -> Value {
     json!({"platform":"tauri", "shellVersion":env!("CARGO_PKG_VERSION"),
         "masterSources":library::MasterSource::list(),"mirrorUrl":library::MIRROR_URL,
-        "softwareRendering":software_rendering(),
-        "checkpoint":read_json(&paths.data.join("batch.json")).ok(),
+        "softwareRendering":software_rendering(), "checkpoint":read_json(&paths.data.join("batch.json")).ok(),
         "defaultOutputDir":paths.output,"cacheDir":paths.data.join("data-cache"),"smoke":paths.smoke, "smokeGroup":paths.smoke_group,
-        "smokeBench":paths.smoke && env::var("ALLEGRO_TEST_BENCH").as_deref()==Ok("1"),
         "stressCount":env::var("ALLEGRO_TEST_COUNT").ok().and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..=1000).contains(n)).unwrap_or(1000),
-        "smokeStress":paths.smoke && env::var("ALLEGRO_TEST_STRESS").as_deref()==Ok("1"),
-        "smokeColor":paths.smoke && env::var("ALLEGRO_TEST_COLOR").as_deref()==Ok("1"), "smokeImport":paths.smoke && env::var("ALLEGRO_TEST_IMPORT").as_deref()==Ok("1")})
+        "smokeBench":smoke_env(paths.smoke,"ALLEGRO_TEST_BENCH"), "smokeStress":smoke_env(paths.smoke,"ALLEGRO_TEST_STRESS"),
+        "smokeColor":smoke_env(paths.smoke,"ALLEGRO_TEST_COLOR"), "smokeImport":smoke_env(paths.smoke,"ALLEGRO_TEST_IMPORT"),
+        "smokeBrowse":smoke_env(paths.smoke,"ALLEGRO_TEST_BROWSE")})
 }
 #[tauri::command]
 fn load_config(paths: State<Paths>) -> Result<Config, String> {
@@ -189,73 +189,40 @@ async fn pick(window: tauri::WebviewWindow, kind: String, title: String) -> Resu
     .map_err(|e| e.to_string())?
 }
 
+fn open_in_explorer(arg: impl AsRef<std::ffi::OsStr>) -> Result<(), String> {
+    let win = env::var_os("SystemRoot").ok_or("找不到系统目录")?;
+    Command::new(PathBuf::from(win).join("explorer.exe")).arg(arg).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
 #[tauri::command]
 fn open_project(url: String) -> Result<(), String> {
-    // Only the URLs shipped with Studio can leave the WebView.
-    let projects: Value = serde_json::from_str(include_str!("../../studio/lib/projects.json"))
-        .map_err(|e| e.to_string())?;
-    if !url.starts_with("https://")
-        || !(url == "https://github.com/Yu-allegro/allegro-voice/releases"
-            || projects
-                .as_array()
-                .is_some_and(|items| items.iter().any(|item| item["url"] == url)))
-    {
-        return Err("不支持的项目链接".into());
-    }
-    let win = env::var_os("SystemRoot").ok_or("找不到系统目录")?;
-    Command::new(PathBuf::from(win).join("explorer.exe"))
-        .arg(url)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    let projects: Value = serde_json::from_str(include_str!("../../studio/lib/projects.json")).map_err(|e| e.to_string())?;
+    let allowed = url.starts_with("https://") && (url == "https://github.com/Yu-allegro/allegro-voice/releases"
+        || projects.as_array().is_some_and(|items| items.iter().any(|item| item["url"] == url)));
+    if !allowed { return Err("不支持的项目链接".into()); }
+    open_in_explorer(url)
 }
-
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum OpenDirTarget {
-    Cache,
-    Output,
-}
-
+enum OpenDirTarget { Cache, Output }
 fn resolve_open_dir_target(paths: &Paths, target: OpenDirTarget) -> Result<PathBuf, String> {
     let path = match target {
         OpenDirTarget::Cache => paths.data.join("data-cache"),
         OpenDirTarget::Output => {
             let configured = paths.load()?.output_dir;
-            let dir = if configured.is_empty() {
-                paths.output.clone()
-            } else {
-                configured.into()
-            };
+            let dir = if configured.is_empty() { paths.output.clone() } else { configured.into() };
             paths.check_output(&dir).map_err(|e| e.to_string())?;
             dir
         }
     };
-    if !path.is_absolute() {
-        return Err("请使用完整目录路径".into());
-    }
+    if !path.is_absolute() { return Err("请使用完整目录路径".into()); }
     fs::create_dir_all(&path).map_err(|e| e.to_string())?;
-    if matches!(target, OpenDirTarget::Cache)
-        && !path
-            .canonicalize()
-            .map_err(|e| e.to_string())?
-            .starts_with(paths.data.canonicalize().map_err(|e| e.to_string())?)
-    {
+    if matches!(target, OpenDirTarget::Cache) && !path.canonicalize().map_err(|e| e.to_string())?.starts_with(paths.data.canonicalize().map_err(|e| e.to_string())?) {
         return Err("缓存目录无效".into());
     }
     Ok(path)
 }
-
 #[tauri::command]
-fn open_dir(paths: State<Paths>, target: OpenDirTarget) -> Result<(), String> {
-    let path = resolve_open_dir_target(&paths, target)?;
-    let win = env::var_os("SystemRoot").ok_or("找不到系统目录")?;
-    Command::new(PathBuf::from(win).join("explorer.exe"))
-        .arg(path)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
-}
+fn open_dir(paths: State<Paths>, target: OpenDirTarget) -> Result<(), String> { open_in_explorer(resolve_open_dir_target(&paths, target)?) }
 
 #[tauri::command]
 fn smoke_result(app: tauri::AppHandle, paths: State<Paths>, report: Value) -> Result<(), String> {
@@ -267,14 +234,59 @@ fn smoke_result(app: tauri::AppHandle, paths: State<Paths>, report: Value) -> Re
     Ok(())
 }
 
+fn configure_webview(app: &tauri::App) {
+    let Some(win) = app.get_webview_window("main") else { return; };
+    let _ = win.with_webview(|wv| unsafe {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6,
+            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        };
+        use windows_core::Interface;
+        let Ok(core) = wv.controller().CoreWebView2() else { return; };
+        if let Ok(v19) = core.cast::<ICoreWebView2_19>() {
+            let _ = v19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+        }
+        if let Ok(s) = core.Settings() {
+            let _ = s.SetIsStatusBarEnabled(false);
+            let _ = s.SetIsBuiltInErrorPageEnabled(false);
+            let _ = s.SetIsZoomControlEnabled(false);
+            if let Ok(s4) = s.cast::<ICoreWebView2Settings4>() {
+                let _ = s4.SetIsPasswordAutosaveEnabled(false);
+                let _ = s4.SetIsGeneralAutofillEnabled(false);
+            }
+            if let Ok(s5) = s.cast::<ICoreWebView2Settings5>() {
+                let _ = s5.SetIsPinchZoomEnabled(false);
+            }
+            if let Ok(s6) = s.cast::<ICoreWebView2Settings6>() {
+                let _ = s6.SetIsSwipeNavigationEnabled(false);
+            }
+        }
+    });
+}
+
+fn browser_args(warp: bool) -> String {
+    let base = "--autoplay-policy=no-user-gesture-required \
+--disable-extensions --disable-background-networking --disable-component-update \
+--disable-domain-reliability --disable-sync --disable-breakpad --no-pings \
+--renderer-process-limit=1 --disk-cache-size=8388608 --media-cache-size=4194304 \
+--enable-low-end-device-mode --force-gpu-mem-available-mb=32 \
+--disable-gpu-compositing --disable-gpu-rasterization --disable-accelerated-2d-canvas \
+--disable-gpu-shader-disk-cache --webgl-msaa-sample-count=0 \
+--js-flags=--max-old-space-size=64 \
+--disable-features=SkiaGraphite,msSmartScreenProtection,msEdgeLLM,msEdgeShopping,Translate,\
+OptimizationGuideModelDownloading,OptimizationHintsFetching,MediaRouter,\
+SpareRendererForSitePerProcess,BackForwardCache,InterestFeedContentSuggestions,\
+AutofillServerCommunication,msEdgeSidebarV2,msWebOOUI,CalculateNativeWinOcclusion";
+    if warp { format!("--use-angle=d3d11-warp {base}") } else { base.into() }
+}
+
 fn main() {
     let mut context = tauri::generate_context!();
     let smoke = env::var_os("ALLEGRO_PREVIEW_SMOKE_DIR").map(PathBuf::from);
     let window = &mut context.config_mut().app.windows[0];
-    if software_rendering() {
-        // Supplying arguments replaces Wry's autoplay default.
-        window.additional_browser_args =
-            Some("--use-angle=d3d11-warp --autoplay-policy=no-user-gesture-required".into());
+    let warp = software_rendering();
+    window.additional_browser_args = Some(browser_args(warp));
+    if warp {
         window.data_directory = Some("software-renderer".into());
     }
     if let Some(dir) = &smoke {
@@ -322,6 +334,7 @@ fn main() {
                 output,
                 smoke: smoke.is_some(),
             });
+            configure_webview(app);
             if smoke.is_some() {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
@@ -366,92 +379,47 @@ mod tests {
     #[test]
     fn config_and_directory_targets() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
-        let paths = Paths {
-            data: root.path().into(),
-            output: root.path().join("default"),
-            smoke: false,
-            smoke_group: false,
-        };
-        let resolve = |target| resolve_open_dir_target(&paths, target).map_err(anyhow::Error::msg);
+        let paths = Paths { data: root.path().into(), output: root.path().join("default"), smoke: false, smoke_group: false };
+        let resolve = |t| resolve_open_dir_target(&paths, t).map_err(anyhow::Error::msg);
         assert_eq!(resolve(OpenDirTarget::Output)?, paths.output);
-        assert_eq!(
-            resolve(OpenDirTarget::Cache)?,
-            paths.data.join("data-cache")
-        );
+        assert_eq!(resolve(OpenDirTarget::Cache)?, paths.data.join("data-cache"));
         assert!(serde_json::from_value::<OpenDirTarget>(json!("other")).is_err());
         for flag in [false, true] {
             let dir = root.path().join("custom");
-            let cfg = Config {
-                manual_master: flag,
-                output_dir: dir.display().to_string(),
-                ..Default::default()
-            };
-            let value = serde_json::to_value(cfg)?;
+            let value = serde_json::to_value(Config { manual_master: flag, output_dir: dir.display().to_string(), ..Default::default() })?;
             assert_eq!(value["manualMaster"], flag);
-            fs::write(
-                paths.data.join("settings.json"),
-                serde_json::to_vec(&value)?,
-            )?;
+            fs::write(paths.data.join("settings.json"), serde_json::to_vec(&value)?)?;
             assert_eq!(paths.load().unwrap().manual_master, flag);
             assert_eq!(resolve(OpenDirTarget::Output)?, dir);
         }
-        fs::write(
-            paths.data.join("settings.json"),
-            r#"{"outputDir":"relative"}"#,
-        )?;
+        fs::write(paths.data.join("settings.json"), r#"{"outputDir":"relative"}"#)?;
         assert!(resolve(OpenDirTarget::Output).is_err());
         Ok(())
     }
     #[test]
     fn invalid_settings_do_not_replace_previous_config() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
-        let file = root.path().join("settings.json");
-        let output = root.path().join("exports");
-        let config = || Config {
-            output_dir: output.to_string_lossy().into_owned(),
-            ..Config::default()
-        };
+        let (file, output) = (root.path().join("settings.json"), root.path().join("exports"));
+        let config = || Config { output_dir: output.to_string_lossy().into_owned(), ..Config::default() };
         save_settings(&file, config()).map_err(anyhow::Error::msg)?;
         let saved = fs::read(&file)?;
         for invalid in [
-            Config {
-                output_dir: "relative".into(),
-                ..config()
-            },
-            Config {
-                ffmpeg_path: "missing.exe".into(),
-                ..config()
-            },
-            Config {
-                local_server_dir: output.to_string_lossy().into_owned(),
-                ..config()
-            },
-            Config {
-                output_dir: file.to_string_lossy().into_owned(),
-                ..config()
-            },
-        ] {
-            assert!(save_settings(&file, invalid).is_err());
-            assert_eq!(saved, fs::read(&file)?);
-        }
+            Config { output_dir: "relative".into(), ..config() },
+            Config { ffmpeg_path: "missing.exe".into(), ..config() },
+            Config { local_server_dir: output.to_string_lossy().into_owned(), ..config() },
+            Config { output_dir: file.to_string_lossy().into_owned(), ..config() },
+        ] { assert!(save_settings(&file, invalid).is_err()); assert_eq!(saved, fs::read(&file)?); }
         assert_eq!(fs::read_dir(output)?.count(), 0);
         Ok(())
     }
-
     #[test]
     #[ignore = "requires ALLEGRO_TEST_FIXTURE with cached voice 7348"]
     fn offline_fixture() -> anyhow::Result<()> {
-        let Some(path) = std::env::var_os("ALLEGRO_TEST_FIXTURE") else {
-            anyhow::bail!("Set ALLEGRO_TEST_FIXTURE");
-        };
-        let root = PathBuf::from(path);
+        let root = PathBuf::from(std::env::var_os("ALLEGRO_TEST_FIXTURE").ok_or_else(|| anyhow::anyhow!("Set ALLEGRO_TEST_FIXTURE"))?);
         let lib = library::Library::load(&root.join("data-cache"), "", "resume")?;
         atomic(&root.join("rust.json"), &serde_json::to_vec(&lib.catalog)?)?;
-        let entry = lib.entry(7348)?;
-        let prepared = assets::prepare(&lib, entry, "")?;
-        assert!(prepared["motionUrl"].is_string());
-        assert!(prepared["expressionUrl"].is_string());
-        assert!(prepared["lipSync"]["rms"].as_array().unwrap().len() > 30);
+        let prepared = assets::prepare(&lib, lib.entry(7348)?, "")?;
+        assert!(prepared["motionUrl"].is_string() && prepared["expressionUrl"].is_string() && prepared["lipSync"]["rms"].as_array().unwrap().len() > 30);
         Ok(())
     }
 }
