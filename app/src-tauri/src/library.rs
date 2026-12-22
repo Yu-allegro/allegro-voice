@@ -52,12 +52,18 @@ impl AssetSource {
     }
 }
 
-const TABLES: [&str; 4] = [
+const TABLES: [&str; 6] = [
     "systemLive2ds",
     "gameCharacters",
     "character2ds",
     "costume2ds",
+    "costume2dGroups",
+    "characterArchiveVoices",
 ];
+
+fn optional_table(t: &str) -> bool {
+    matches!(t, "costume2dGroups" | "characterArchiveVoices")
+}
 #[derive(Default, Copy, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MasterSource {
@@ -534,6 +540,9 @@ impl Library {
                             }
                         }
                     }
+                    if optional_table(t) {
+                        return Ok((V::Null, String::new()));
+                    }
                     bail!("下载数据表 {t} 失败")
                 };
                 std::thread::scope(|scope| -> Result<()> {
@@ -543,7 +552,7 @@ impl Library {
                             .join()
                             .map_err(|_| anyhow::anyhow!("读取数据表 {t} 失败"))??;
                         master[t] = rows;
-                        if !activity.tables.contains(&origin) {
+                        if !origin.is_empty() && !activity.tables.contains(&origin) {
                             activity.tables.push(origin);
                         }
                     }

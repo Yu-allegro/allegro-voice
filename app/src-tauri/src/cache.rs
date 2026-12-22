@@ -102,6 +102,8 @@ impl Stats {
                                 | "systemLive2ds.json"
                                 | "character2ds.json"
                                 | "costume2ds.json"
+                                | "costume2dGroups.json"
+                                | "characterArchiveVoices.json"
                         )
                 }
                 ["manifest", file] => {

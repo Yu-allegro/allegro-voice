@@ -1,12 +1,18 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { ImagePlus, RotateCcw, SlidersHorizontal } from 'lucide-vue-next'
 import { frames, type FrameId } from './lib/frames'
 import type { BackgroundPreset, CostumeItem, PreparedEntry, VoiceEntry } from './lib/types'
-defineProps<{ lock: boolean; entry?: VoiceEntry; item?: PreparedEntry; loading: boolean; costumes: CostumeItem[]; bg: BackgroundPreset }>()
+const props = defineProps<{ lock: boolean; entry?: VoiceEntry; item?: PreparedEntry; loading: boolean; costumes: CostumeItem[]; bg: BackgroundPreset }>()
 const emit = defineEmits<{ reset: []; background: [preset: BackgroundPreset]; costume: [bundle: string] }>()
 const preset = defineModel<FrameId>('preset', { required: true })
 const showBubble = defineModel<boolean>('showBubble', { required: true })
 const bubble = defineModel<string>('bubble', { required: true })
+const defaultCostumeLabel = computed(() => {
+  const bundle = props.entry?.modelBundleName
+  const matched = bundle ? props.costumes.find((c) => c.bundleName === bundle) : undefined
+  return matched ? `默认 · ${matched.label}` : '默认服装'
+})
 const backgrounds = [
   ['archive', '角色档案'],
   ['home', '主界面'],
@@ -34,7 +40,7 @@ const backgrounds = [
         :disabled="!entry || loading"
         @change="emit('costume', ($event.target as HTMLSelectElement).value)"
       >
-        <option :value="entry?.modelBundleName">默认服装</option>
+        <option :value="entry?.modelBundleName">{{ defaultCostumeLabel }}</option>
         <option
           v-for="c in costumes.filter((c) => c.bundleName !== entry?.modelBundleName)"
           :key="c.bundleName"
