@@ -24,7 +24,7 @@ const backgrounds = [
   <fieldset :disabled="lock">
     <div class="line">
       <SlidersHorizontal /><h2>画面</h2><span class="spacer" />
-      <button title="重置构图" @click="emit('reset')"><RotateCcw /></button>
+      <button type="button" title="重置构图" aria-label="重置构图" @click="emit('reset')"><RotateCcw /></button>
     </div>
     <label>画幅<select v-model="preset">
       <option v-for="f in frames" :key="f.id" :value="f.id">{{ f.name }}</option>
@@ -39,14 +39,14 @@ const backgrounds = [
     </select></label>
     <div class="label">背景</div>
     <div class="swatches">
-      <button v-for="[id, label] in backgrounds" :key="id" :class="{ active: bg === id }" @click="emit('background', id)">
+      <button v-for="[id, label] in backgrounds" type="button" :aria-pressed="bg === id" :key="id" :class="{ active: bg === id }" @click="emit('background', id)">
         <ImagePlus v-if="id === 'custom'" /><i v-else :class="id" />{{ label }}
       </button>
     </div>
     <label class="check">
       <input v-model="showBubble" type="checkbox" />显示对话气泡<span class="spacer" />
-      <button title="恢复原文" :disabled="!entry" @click="bubble = entry?.serif || ''"><RotateCcw /></button>
+      <button type="button" title="恢复原文" aria-label="恢复原文" :disabled="!entry" @click="bubble = entry?.serif || ''"><RotateCcw /></button>
     </label>
-    <textarea v-if="showBubble" v-model="bubble" :disabled="!entry" aria-label="编辑台词" placeholder="在这里编辑当前台词" rows="3" />
+    <textarea v-if="showBubble" v-model="bubble" lang="ja" :disabled="!entry" aria-label="编辑台词" placeholder="在这里编辑当前台词" rows="3" />
   </fieldset>
 </template>

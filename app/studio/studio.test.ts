@@ -3,7 +3,7 @@ import { nextTick } from 'vue'
 import { characterAvatarUrl, themeFor } from './theme'
 import { useUpdates } from './updates'
 import { identifyLuma } from './videoColor'
-import { nextEntryIndex } from './lib/nav'
+import { nextEntryIndex, nextTabIndex } from './lib/nav'
 import {
   ONBOARDING_STEP_COUNT,
   ONBOARDING_STORAGE_KEY,
@@ -112,6 +112,24 @@ describe('Studio onboarding state', () => {
     expect(clampOnboardingStep(1.8)).toBe(1)
     expect(clampOnboardingStep(99)).toBe(ONBOARDING_STEP_COUNT - 1)
     expect(clampOnboardingStep(Number.NaN)).toBe(0)
+  })
+})
+
+describe('nextTabIndex', () => {
+  it('moves left and right and wraps at both ends', () => {
+    expect(nextTabIndex(1, 3, 'ArrowRight')).toBe(2)
+    expect(nextTabIndex(2, 3, 'ArrowRight')).toBe(0)
+    expect(nextTabIndex(1, 3, 'ArrowLeft')).toBe(0)
+    expect(nextTabIndex(0, 3, 'ArrowLeft')).toBe(2)
+  })
+  it('jumps to the first and last tabs', () => {
+    expect(nextTabIndex(1, 4, 'Home')).toBe(0)
+    expect(nextTabIndex(1, 4, 'End')).toBe(3)
+  })
+  it('ignores unrelated keys and empty lists', () => {
+    expect(nextTabIndex(1, 3, 'Tab')).toBe(-1)
+    expect(nextTabIndex(0, 0, 'ArrowRight')).toBe(-1)
+    expect(nextTabIndex(0, 0, 'Home')).toBe(-1)
   })
 })
 

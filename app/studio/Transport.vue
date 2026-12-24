@@ -17,11 +17,11 @@ const clock = (t: number) => {
 </script>
 <template>
   <div class="transport">
-    <button title="上一条 (↑)" :disabled="disabled" @click="emit('skip', -1)"><SkipBack /></button>
-    <button class="round play" title="播放或暂停（空格）" :disabled="disabled" @click="emit('toggle')">
+    <button type="button" title="上一条 (↑)" aria-label="上一条" :disabled="disabled" @click="emit('skip', -1)"><SkipBack /></button>
+    <button type="button" class="round play" :aria-label="playing ? '暂停' : '播放'" title="播放或暂停（空格）" :disabled="disabled" @click="emit('toggle')">
       <Pause v-if="playing" /><Play v-else />
     </button>
-    <button title="下一条 (↓)" :disabled="disabled" @click="emit('skip', 1)"><SkipForward /></button>
+    <button type="button" title="下一条 (↓)" aria-label="下一条" :disabled="disabled" @click="emit('skip', 1)"><SkipForward /></button>
     <time>{{ clock(time) }}</time>
     <div class="wave" :style="{ '--position': (time / total) * 100 + '%' }">
       <i v-for="(v, i) in levels" :key="i" v-memo="[v, i / levels.length <= time / total]"
@@ -32,6 +32,6 @@ const clock = (t: number) => {
         @pointerup="emit('end')" @pointercancel="emit('end')" @keyup="emit('end')" />
     </div>
     <time>{{ clock(total) }}</time>
-    <button :class="{ on: loop }" :aria-pressed="loop" title="单条循环 (L)" @click="emit('loop')"><Repeat2 /></button>
+    <button type="button" :class="{ on: loop }" :aria-pressed="loop" title="单条循环 (L)" aria-label="单条循环" @click="emit('loop')"><Repeat2 /></button>
   </div>
 </template>

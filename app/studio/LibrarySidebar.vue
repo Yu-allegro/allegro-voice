@@ -96,20 +96,20 @@ const resetAll = () => { flushQuery(''); characterId.value = null; unit.value = 
   <aside class="library">
     <div class="line">
       <LibraryBig /><h2>语音库</h2><span class="spacer" />
-      <button title="按角色或团体筛选" :class="['filter-btn', { on: showFilters || activeFilterCount > 0 }]" @click="showFilters = !showFilters">
+      <button type="button" title="按角色或团体筛选" aria-label="按角色或团体筛选" :aria-pressed="showFilters" :aria-expanded="showFilters" :class="['filter-btn', { on: showFilters || activeFilterCount > 0 }]" @click="showFilters = !showFilters">
         <SlidersHorizontal /><span v-if="activeFilterCount" class="filter-dot" aria-hidden="true" />
       </button>
-      <button title="只看收藏" :class="{ on: favOnly }" @click="favOnly = !favOnly">
+      <button type="button" title="只看收藏" aria-label="只看收藏" :aria-pressed="favOnly" :class="{ on: favOnly }" @click="favOnly = !favOnly">
         <Heart :fill="favOnly ? 'currentColor' : 'none'" />
       </button>
     </div>
     <label class="search">
-      <Search /><input ref="searchInput" :value="input" placeholder="搜索角色、台词、别名或编号"
+      <Search /><input ref="searchInput" aria-label="搜索角色、台词、别名或编号" :value="input" placeholder="搜索角色、台词、别名或编号"
         @input="updateQuery(($event.target as HTMLInputElement).value)"
         @keydown.enter.prevent="submitQuery"
         @keydown.escape.stop="input ? flushQuery('') : searchInput?.blur()" />
       <kbd v-if="!input" class="kbd" aria-hidden="true">Ctrl F</kbd>
-      <button v-else title="清除搜索" @click="flushQuery('')"><X /></button>
+      <button type="button" v-else title="清除搜索" aria-label="清除搜索" @click="flushQuery('')"><X /></button>
     </label>
     <div v-if="showFilters" class="filters">
       <select v-model="characterId" aria-label="按角色筛选">
@@ -123,14 +123,14 @@ const resetAll = () => { flushQuery(''); characterId.value = null; unit.value = 
       <button v-if="activeFilterCount" class="filter-reset" @click="characterId = null; unit = null">重置筛选</button>
     </div>
     <div v-else-if="activeFilterCount" class="active-filters">
-      <button v-if="characterId !== null" class="filter-chip" @click="characterId = null">{{ selectedCharLabel }}<X /></button>
-      <button v-if="unit !== null" class="filter-chip" @click="unit = null">{{ selectedUnitLabel }}<X /></button>
+      <button v-if="characterId !== null" type="button" class="filter-chip" :aria-label="'移除角色筛选：' + selectedCharLabel" @click="characterId = null">{{ selectedCharLabel }}<X /></button>
+      <button v-if="unit !== null" type="button" class="filter-chip" :aria-label="'移除团体筛选：' + selectedUnitLabel" @click="unit = null">{{ selectedUnitLabel }}<X /></button>
     </div>
-    <div class="switch">
-      <button :aria-pressed="tab === 'birthdayGroups'" @click="changeTab('birthdayGroups')">
+    <div class="switch" role="group" aria-label="语音分类">
+      <button type="button" :aria-pressed="tab === 'birthdayGroups'" @click="changeTab('birthdayGroups')">
         生日 / 纪念<span v-if="hasQueryOrFilter" class="tab-badge">{{ birthdayGroups.length }}</span>
       </button>
-      <button :aria-pressed="tab === 'otherGroups'" @click="changeTab('otherGroups')">
+      <button type="button" :aria-pressed="tab === 'otherGroups'" @click="changeTab('otherGroups')">
         日常 / 季节<span v-if="hasQueryOrFilter" class="tab-badge">{{ otherGroups.length }}</span>
       </button>
     </div>
@@ -155,7 +155,8 @@ const resetAll = () => { flushQuery(''); characterId.value = null; unit.value = 
               <small>{{ tokens.length && (groupHitCounts.get(g.key) ?? 0) > 0 ? `命中 ${groupHitCounts.get(g.key)} / ${g.entries.length} 条` : `${g.entries.length} 条语音` }}</small>
             </span>
           </button>
-          <button :class="{ saved: favorites.has(g.key) }" title="收藏分组" @click="star(g)">
+          <button type="button" :class="{ saved: favorites.has(g.key) }" :aria-label="'收藏分组：' + g.title"
+            :aria-pressed="favorites.has(g.key)" :title="favorites.has(g.key) ? '取消收藏分组' : '收藏分组'" @click="star(g)">
             <Heart :fill="favorites.has(g.key) ? 'currentColor' : 'none'" />
           </button>
         </div>
@@ -180,7 +181,7 @@ const resetAll = () => { flushQuery(''); characterId.value = null; unit.value = 
               <b class="truncate"><Highlight :text="hit.entry.speakerLabel" :tokens="tokens" /></b>
               <small class="truncate">{{ hit.group.title }}</small>
             </span>
-            <span class="hit-snippet"><Highlight :text="hit.entry.serif.replace(/\r?\n/g, ' ')" :tokens="tokens" /></span>
+            <span class="hit-snippet" lang="ja"><Highlight :text="hit.entry.serif.replace(/\r?\n/g, ' ')" :tokens="tokens" /></span>
           </span>
         </button>
         <div v-if="!flatHits.length" class="hint takes-empty">

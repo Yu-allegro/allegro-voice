@@ -15,6 +15,7 @@ body {
 button, input, select, textarea { color: inherit; font: inherit; }
 button, input, select, textarea, fieldset { min-width: 0; border: 0; margin: 0; }
 fieldset { padding: 0; }
+:lang(ja) { font-family: 'Segoe UI Variable Text', 'Segoe UI Variable', 'Yu Gothic UI', 'Meiryo UI', 'Microsoft YaHei UI', system-ui, sans-serif; }
 ::selection { background: color-mix(in srgb, var(--character) 26%, transparent); color: var(--ink); }
 
 .scroll, .onboarding-panel, .release-notes {
@@ -140,7 +141,7 @@ header .border svg { width: 14px; height: 14px; }
 .search:hover { border-color: var(--edge); }
 .search:focus-within { background: var(--surface); border-color: color-mix(in srgb, var(--a) 74%, var(--line)); box-shadow: 0 0 0 2px color-mix(in srgb, var(--character) 16%, transparent); }
 .search input { border: 0; padding: 7px 0; outline: none; flex: 1; color: var(--ink); background: none; box-shadow: none; }
-.search button { padding: 2px; border-radius: 6px; }
+.search button { min-width: 24px; min-height: 24px; padding: 2px; border-radius: 6px; }
 .search .kbd { font: 600 10px/1.2 'Segoe UI Variable', sans-serif; padding: 2px 5px; border-radius: 5px; border: 1px solid var(--line); background: var(--surface); color: var(--muted); }
 .filter-btn { position: relative; }
 .filter-dot { position: absolute; top: 5px; right: 5px; width: 6px; height: 6px; border-radius: 50%; background: var(--character); }
@@ -176,7 +177,9 @@ header .border svg { width: 14px; height: 14px; }
 .view-switch { grid-template-columns: 1fr 1fr; margin: -2px 14px 8px; }
 .settings-nav, .onboarding-steps { grid-template-columns: repeat(3, 1fr); }
 .view-switch button, .settings-nav button, .onboarding-steps button { font-size: 12px; padding: 5px 8px; border-radius: 6px; font-variant-numeric: tabular-nums; }
-.view-switch button[aria-pressed='true'], .settings-nav button[aria-pressed='true'], .onboarding-steps button.active {
+.settings-nav button { border: 1px solid transparent; }
+.settings-nav button[aria-selected='true'] { border-color: color-mix(in srgb, var(--character) 26%, var(--line)); }
+.view-switch button[aria-pressed='true'], .settings-nav button[aria-selected='true'], .onboarding-steps button.active {
   background: var(--surface); color: var(--a); font-weight: 600; box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
 }
 
@@ -339,17 +342,54 @@ mark { background: color-mix(in srgb, #f5b938 42%, transparent); color: inherit;
 .actions progress::-webkit-progress-value { background: var(--a); }
 
 /* Modals (Settings, About, Onboarding) */
-.overlay, dialog::backdrop { position: fixed; inset: 0; display: grid; place-items: center; z-index: 4; background: rgba(8, 12, 22, 0.56); }
+dialog::backdrop {
+  overflow: hidden; overscroll-behavior: contain; background: rgba(8, 12, 22, 0);
+  transition-property: background-color, display, overlay;
+  transition-duration: 180ms;
+  transition-timing-function: var(--ease-out);
+  transition-behavior: allow-discrete;
+}
+dialog[open]::backdrop { background: rgba(8, 12, 22, 0.56); }
 dialog:modal { overscroll-behavior: contain; }
-.dialog, dialog.onboarding-dialog[open] {
+dialog.dialog, dialog.onboarding-dialog {
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 180ms;
+  transition-timing-function: var(--ease-out);
+  transition-behavior: allow-discrete;
+}
+dialog.dialog[open], dialog.onboarding-dialog[open] {
+  opacity: 1;
   display: flex; flex-direction: column; gap: 14px; background: var(--surface); color: var(--ink);
   border: 1px solid var(--edge); box-shadow: 0 24px 64px -16px rgba(7, 16, 36, 0.5);
   padding: 22px; border-radius: 14px; overflow: hidden;
 }
-.dialog { width: min(640px, 95vw); height: min(700px, 92vh); }
+dialog.dialog[open] { margin: auto; width: 640px; height: 700px; max-width: 95vw; max-height: 92vh; }
 dialog.onboarding-dialog[open] { width: min(580px, 94vw); max-height: min(620px, 90vh); margin: auto; }
+@starting-style {
+  dialog[open]::backdrop { background: rgba(8, 12, 22, 0); }
+  dialog.dialog[open], dialog.onboarding-dialog[open] { opacity: 0; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  dialog.dialog, dialog.onboarding-dialog { transform: translateY(10px) scale(0.96); }
+  dialog.dialog[open], dialog.onboarding-dialog[open] { transform: translateY(0) scale(1); }
+  @starting-style {
+    dialog.dialog[open], dialog.onboarding-dialog[open] { transform: translateY(10px) scale(0.96); }
+  }
+}
 .dialog-body { display: grid; align-content: start; gap: 14px; padding: 2px 10px 4px 2px; margin-right: -10px; }
 .dialog-body > * { min-width: 0; }
+.dialog-error {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 8px 10px 8px 12px; border-radius: 9px; font-size: 12px; user-select: text; word-break: break-word;
+  background: color-mix(in srgb, #e11d48 11%, var(--paper)); color: #9f1239;
+  border: 1px solid color-mix(in srgb, #e11d48 28%, var(--line));
+}
+.studio.dark .dialog-error {
+  background: color-mix(in srgb, #f43f5e 18%, var(--paper)); color: #ffe4e6;
+  border-color: color-mix(in srgb, #fb7185 35%, var(--line));
+}
+.dialog-error button { color: inherit; padding: 4px; flex: none; }
 .dialog h3 { margin: 0; color: var(--a); font-size: 13.5px; font-weight: 650; }
 .dialog label { display: grid; gap: 6px; }
 .dialog input { flex: 1; user-select: text; }
@@ -426,7 +466,7 @@ dialog.onboarding-dialog[open] { width: min(580px, 94vw); max-height: min(620px,
   .takes { height: 22vh; }
 }
 @media (max-height: 790px) {
-  .dialog { padding: 16px 18px; gap: 10px; }
+  dialog.dialog[open] { padding: 16px 18px; gap: 10px; }
   .updates { padding: 11px; gap: 7px; }
   .release-notes { max-height: 68px; }
 }
@@ -440,6 +480,6 @@ dialog.onboarding-dialog[open] { width: min(580px, 94vw); max-height: min(620px,
   .source-switch .source, header .border { padding-inline: 9px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { transition: none !important; animation-duration: 0.01ms !important; }
+  *, *::before, *::after, dialog::backdrop { transition: none !important; animation-duration: 0.01ms !important; }
   button:not(:disabled):active, .play:not(:disabled):hover { transform: none; }
 }

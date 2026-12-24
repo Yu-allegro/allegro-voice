@@ -6,6 +6,17 @@ import {
   type SearchFilters,
 } from './search'
 
+export function nextTabIndex(current: number, count: number, key: string): number {
+  if (count <= 0) return -1
+  switch (key) {
+    case 'ArrowRight': return (current + 1) % count
+    case 'ArrowLeft': return (current + count - 1) % count
+    case 'Home': return 0
+    case 'End': return count - 1
+    default: return -1
+  }
+}
+
 export function nextEntryIndex(ids: number[], currentId: number | undefined, sign: number): number {
   if (!ids.length) return -1
   const idx = ids.indexOf(currentId ?? -1)

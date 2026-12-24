@@ -68,7 +68,8 @@ const group = shallowRef<VoiceGroup>(), entry = shallowRef<VoiceEntry>()
 const cached = ref(new Set<number>()), busy = ref(''), customHash = ref<string>(), syncing = ref(true)
 const theme = computed(() => themeFor(group.value, entry.value, dark.value))
 const costumes = computed(() => data.value?.costumesByChar[entry.value?.characterId || 0] || [])
-const lock = computed(() => !!busy.value || syncing.value || installing.value || picking.value || settings.value || onboarding.value)
+const settingsDisabled = computed(() => !!busy.value || syncing.value || installing.value || picking.value || onboarding.value)
+const lock = computed(() => settingsDisabled.value || settings.value)
 
 const preset = ref(frameId(info.smoke ? undefined : localStorage.voiceFrame))
 const viewport = computed(() => frames.find(f => f.id === preset.value) || frames[0])
@@ -289,9 +290,8 @@ function key(e: KeyboardEvent) {
     void nextTick(() => sidebarRef.value?.focusSearch()).catch(fail)
     return
   }
-  if (installing.value || working.value || onboarding.value || e.ctrlKey || e.altKey || e.metaKey) return
-  if (e.key === 'Escape') { settings.value = false; return }
-  if (settings.value || lock.value || (loading.value && e.key !== 'ArrowUp' && e.key !== 'ArrowDown') ||
+  if (installing.value || working.value || onboarding.value || settings.value || e.ctrlKey || e.altKey || e.metaKey) return
+  if (lock.value || (loading.value && e.key !== 'ArrowUp' && e.key !== 'ArrowDown') ||
       (e.target as HTMLElement).matches('textarea,input,select,button:focus-visible')) return
   if (!e.repeat && e.key === '/') {
     e.preventDefault(); left.value = true
@@ -341,19 +341,19 @@ onBeforeUnmount(() => { cancelJob(); cancelAnimationFrame(visualFrame); window.r
       <strong class="brand">Allegro <b>Voice</b></strong>
       <small class="version" :title="info.softwareRendering ? '当前使用 CPU 软件渲染舞台（兼容模式）' : ''">{{ info.shellVersion }}{{ info.softwareRendering ? ' · 软件渲染' : '' }}</small>
       <span class="spacer" />
-      <button class="border" aria-label="数据来源" title="配置公开数据源与本地快照" :disabled="lock" @click="openSources"><Database />数据来源</button>
+      <button class="border" aria-label="数据来源" title="配置公开数据源与本地快照" :disabled="settingsDisabled" @click="openSources"><Database />数据来源</button>
       <div class="switch source-switch" role="group" aria-label="数据源">
         <button class="source" title="默认推荐：直接同步在线日服公开数据" :aria-pressed="data?.status.mode !== 'local'" :disabled="lock" @click="refresh('public')">日服公开数据</button>
         <button class="source" :title="cfg.localServerDir ? '切换到已配置的本地快照' : '进阶选项：需先在数据来源中配置本地快照目录，正常使用请选择日服公开数据'"
-          :aria-pressed="data?.status.mode === 'local'" :disabled="lock" @click="cfg.localServerDir ? refresh('local') : openSources()">本地快照</button>
+          :aria-pressed="data?.status.mode === 'local'" :disabled="settingsDisabled" @click="cfg.localServerDir ? refresh('local') : openSources()">本地快照</button>
       </div>
       <button class="border" :disabled="lock" @click="refresh(data?.status.mode || 'public')">
         <RefreshCw :class="{ spin: syncing }" />{{ syncing ? '同步中' : '同步数据' }}
       </button>
       <span class="rule" />
-      <button title="新手引导" aria-label="新手引导" :class="{ on: onboarding }" @click="onboarding = true"><CircleHelp /></button>
-      <button title="切换外观" @click="dark = !dark"><Sun v-if="dark" /><Moon v-else /></button>
-      <button title="设置与更新" :class="{ on: release }" :disabled="lock" @click="openSettings"><Settings2 /><span v-if="release">有新版本</span></button>
+      <button type="button" title="新手引导" aria-label="新手引导" :class="{ on: onboarding }" @click="onboarding = true"><CircleHelp /></button>
+      <button type="button" title="切换外观" aria-label="切换深色外观" :aria-pressed="dark" @click="dark = !dark"><Sun v-if="dark" /><Moon v-else /></button>
+      <button type="button" title="设置与更新" :aria-label="release ? '设置与更新（有新版本）' : '设置与更新'" :class="{ on: release }" :disabled="settingsDisabled" @click="openSettings"><Settings2 /><span v-if="release">有新版本</span></button>
     </header>
     <div class="workspace">
       <LibrarySidebar ref="sidebarRef" v-show="left" v-model:q="q" v-model:tab="tab" v-model:fav-only="favOnly"
@@ -362,22 +362,22 @@ onBeforeUnmount(() => { cancelJob(); cancelAnimationFrame(visualFrame); window.r
         @choose="choose" @choose-entry="chooseEntry" @next-match="jumpNextMatch" />
       <main>
         <div class="bar">
-          <button :class="{ on: left }" title="语音库" @click="left = !left"><PanelLeft /></button>
+          <button type="button" :class="{ on: left }" title="语音库" aria-label="显示或隐藏语音库" :aria-pressed="left" @click="left = !left"><PanelLeft /></button>
           <span class="rule" /><strong>{{ group?.title || '舞台预览' }}</strong>
           <ChevronRight v-if="entry" /><span class="truncate">{{ entry?.speakerLabel }}</span>
           <small v-if="loading && item" class="loading-pill">加载中…</small>
           <span class="spacer" />
           <div class="zoom-pill" role="group" aria-label="画面缩放">
-            <button :disabled="lock" title="缩小" @click="scale(-0.05)"><Minus /></button>
-            <button class="percent" :disabled="lock" title="重置构图" @click="reset">{{ Math.round(zoom * 100) }}%</button>
-            <button :disabled="lock" title="放大" @click="scale(0.05)"><Plus /></button>
+            <button type="button" :disabled="lock" title="缩小" aria-label="缩小画面" @click="scale(-0.05)"><Minus /></button>
+            <button type="button" class="percent" :disabled="lock" title="重置构图" :aria-label="'重置构图，当前缩放 ' + Math.round(zoom * 100) + '%'" @click="reset">{{ Math.round(zoom * 100) }}%</button>
+            <button type="button" :disabled="lock" title="放大" aria-label="放大画面" @click="scale(0.05)"><Plus /></button>
           </div>
           <div class="volume">
-            <button :title="muted ? '恢复声音 (M)' : '静音 (M)'" @click="muted = !muted"><VolumeX v-if="muted || !volume" /><Volume2 v-else /></button>
+            <button type="button" aria-label="静音" :aria-pressed="muted" :title="muted ? '恢复声音 (M)' : '静音 (M)'" @click="muted = !muted"><VolumeX v-if="muted || !volume" /><Volume2 v-else /></button>
             <label>试听音量 {{ Math.round(volume * 100) }}%<input v-model.number="volume" type="range" min="0" max="1" step="0.01" /></label>
           </div>
           <span class="rule" />
-          <button :class="{ on: right }" title="画面与导出" :disabled="!!busy" @click="right = !right"><PanelRight /></button>
+          <button type="button" :class="{ on: right }" title="画面与导出" aria-label="显示或隐藏画面与导出栏" :aria-pressed="right" :disabled="!!busy" @click="right = !right"><PanelRight /></button>
         </div>
         <section class="stage" @wheel.prevent="!lock && scale($event.deltaY < 0 ? 0.05 : -0.05)">
           <div ref="host" class="canvas" :class="{ invisible: !item && !busy }"
@@ -419,7 +419,7 @@ onBeforeUnmount(() => { cancelJob(); cancelAnimationFrame(visualFrame); window.r
               <small v-else>{{ String(row.index + 1).padStart(2, '0') }}</small>
               <i :style="{ background: row.entry.accentColor }" />
               <b class="truncate"><Highlight :text="row.entry.speakerLabel" :tokens="queryTokens" /></b>
-              <span class="truncate"><Highlight :text="row.entry.serif.replace(/\r?\n/g, ' ')" :tokens="queryTokens" /></span>
+              <span class="truncate" lang="ja"><Highlight :text="row.entry.serif.replace(/\r?\n/g, ' ')" :tokens="queryTokens" /></span>
               <Check v-if="cached.has(row.entry.id)" />
             </button>
             <p v-if="!group" class="hint">选中分组后，在这里切换说话人和台词。</p>
@@ -435,13 +435,13 @@ onBeforeUnmount(() => { cancelJob(); cancelAnimationFrame(visualFrame); window.r
           <StageControls v-model:preset="preset" v-model:show-bubble="showBubble" v-model:bubble="bubble"
             :lock="lock" :entry="entry" :item="item" :loading="loading" :costumes="costumes" :bg="bg"
             @reset="reset" @background="background" @costume="entry && select(entry, false, $event)" />
-          <fieldset :disabled="lock">
+          <fieldset :disabled="settingsDisabled">
             <div class="line">
               <Clapperboard /><h2>导出</h2><span class="spacer" />
-              <button title="打开输出目录" @click="invoke('open_dir', { target: 'output' }).catch(fail)"><FolderOpen /></button>
+              <button type="button" title="打开输出目录" aria-label="打开输出目录" @click="invoke('open_dir', { target: 'output' }).catch(fail)"><FolderOpen /></button>
             </div>
-            <div class="switch">
-              <button v-for="f in ['mp4', 'webm_alpha', 'mov_alpha'] as const" :key="f" :aria-pressed="options.format === f" @click="options.format = f">{{ ext(f).toUpperCase() }}</button>
+            <div class="switch" role="group" aria-label="导出格式">
+              <button v-for="f in ['mp4', 'webm_alpha', 'mov_alpha'] as const" :key="f" type="button" :aria-pressed="options.format === f" @click="options.format = f">{{ ext(f).toUpperCase() }}</button>
             </div>
             <div class="export-pair">
               <label>帧率<select v-model="options.fps"><option :value="60">60 fps</option><option :value="30">30 fps</option></select></label>
@@ -493,9 +493,9 @@ onBeforeUnmount(() => { cancelJob(); cancelAnimationFrame(visualFrame); window.r
       </aside>
     </div>
     <SettingsDialog v-if="settings" v-model:working="working" :sources-first="showSources" :status="data?.status" :cfg="cfg" :info="info" :updates="updates" :loading="loading"
-      @close="settings = false" @saved="saved" @fail="fail" @stop="stop" @cleared="cleared" />
+      @close="settings = false" @saved="saved" @stop="stop" @cleared="cleared" />
     <OnboardingDialog v-if="onboarding" :has-local-snapshot="Boolean(cfg.localServerDir)" :source-mode="data?.status.mode"
       @close="closeOnboarding" @open-sources="openSourcesFromGuide" />
-    <div v-if="notice" :class="['toast', { error }]" role="status">{{ notice }}<button title="关闭提示" @click="notice = ''"><X /></button></div>
+    <div v-if="notice" :class="['toast', { error }]" role="status">{{ notice }}<button type="button" title="关闭提示" aria-label="关闭提示" @click="notice = ''"><X /></button></div>
   </div>
 </template>
