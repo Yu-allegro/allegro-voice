@@ -363,8 +363,8 @@ onBeforeUnmount(() => { cancelJob(); cancelAnimationFrame(visualFrame); window.r
       <main>
         <div class="bar">
           <button type="button" :class="{ on: left }" title="语音库" aria-label="显示或隐藏语音库" :aria-pressed="left" @click="left = !left"><PanelLeft /></button>
-          <span class="rule" /><strong>{{ group?.title || '舞台预览' }}</strong>
-          <ChevronRight v-if="entry" /><span class="truncate">{{ entry?.speakerLabel }}</span>
+          <span class="rule" /><strong :title="group?.title || undefined">{{ group?.title || '舞台预览' }}</strong>
+          <ChevronRight v-if="entry" /><span class="truncate" :title="entry?.speakerLabel || undefined">{{ entry?.speakerLabel }}</span>
           <small v-if="loading && item" class="loading-pill">加载中…</small>
           <span class="spacer" />
           <div class="zoom-pill" role="group" aria-label="画面缩放">
