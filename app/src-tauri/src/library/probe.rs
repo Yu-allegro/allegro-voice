@@ -115,7 +115,12 @@ fn check_bundle(request: reqwest::blocking::RequestBuilder) -> Result<()> {
     Ok(())
 }
 fn parse_mirror_header(prefix: &[u8], av: &str) -> Result<()> {
-    let head = std::str::from_utf8(prefix)?.split_once(",\"names\"").context("资源索引无效")?.0;
+    let needle = b",\"names\"";
+    let pos = prefix
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .context("资源索引无效")?;
+    let head = std::str::from_utf8(&prefix[..pos])?;
     let header: Value = serde_json::from_str(&format!("{head}}}"))?;
     ensure!(header["format"] == "sekai-bundle-index" && header["version"] == 1 && header["os"] == "android", "无效镜像");
     ensure!(header["assetVersion"] == av, "镜像版本不匹配");
@@ -231,5 +236,9 @@ mod tests {
         assert!(parse_mirror_header(ok, "7.2.0").is_ok());
         assert!(parse_mirror_header(ok, "7.1.0").is_err());
         assert!(parse_mirror_header(b"{broken", "7.2.0").is_err());
+        // Range slice splitting a multi-byte UTF-8 character AFTER ,"names" must still succeed
+        let mut split_utf8 = br#"{"format":"sekai-bundle-index","version":1,"assetVersion":"7.2.0","os":"android","names":["#.to_vec();
+        split_utf8.extend_from_slice(&[0xE6, 0x97]); // truncated 3-byte UTF-8 sequence inside names
+        assert!(parse_mirror_header(&split_utf8, "7.2.0").is_ok(), "truncated UTF-8 after ,\"names\" must not fail header parsing");
     }
 }

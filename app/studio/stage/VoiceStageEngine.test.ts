@@ -4,8 +4,10 @@ import { straightAlpha } from './glPass'
 import { VoiceStageEngine } from './VoiceStageEngine'
 
 const fromURL = vi.hoisted(() => vi.fn())
+const assetsUnload = vi.hoisted(() => vi.fn(async () => {}))
+const EMPTY_TEX = vi.hoisted(() => ({ __empty: true }))
 vi.mock('@pixi/unsafe-eval', () => ({}))
-vi.mock('pixi.js', () => ({ Texture: { fromURL }, BaseTexture: undefined, MIPMAP_MODES: undefined, utils: undefined }))
+vi.mock('pixi.js', () => ({ Texture: { fromURL, EMPTY: EMPTY_TEX }, Assets: { unload: assetsUnload }, BaseTexture: undefined, MIPMAP_MODES: undefined, utils: undefined }))
 const from = vi.hoisted(() => vi.fn())
 vi.mock('@sekai-world/pixi-live2d-display-mulmotion/cubism4', () => ({
   Live2DModel: { from }, Live2DFactory: { findRuntime: () => undefined }, MotionPriority: { FORCE: 3 },
@@ -146,4 +148,36 @@ it('keeps just one alpha pass during a batch and restores preview on completion'
   engine.endBatch()
   expect(close2).toHaveBeenCalledOnce()
   expect(engine.renderFrame).toHaveBeenCalledOnce()
+})
+
+it('detaches bgSprite texture before destroying blurredBg and unloads dot overlay in destroy()', () => {
+  vi.stubGlobal('cancelAnimationFrame', vi.fn())
+  assetsUnload.mockClear()
+  const destroyBlurred = vi.fn()
+  const blurredTex = { destroy: destroyBlurred }
+  const bgSprite = { texture: blurredTex as unknown, visible: true }
+  const engine: VoiceStageEngine = Object.assign(Object.create(VoiceStageEngine.prototype), {
+    bgSprite,
+    blurredBg: { source: {}, blurred: blurredTex },
+    dotTexLoaded: true,
+    app: { destroy: vi.fn() },
+    backgrounds: { clear: vi.fn() },
+    loading: Promise.resolve(),
+    particleTex: {},
+    bubbleTexture: { destroy: vi.fn() },
+    endBatch: vi.fn(),
+    disposeModel: vi.fn(),
+  })
+  let textureDuringDestroy: unknown
+  destroyBlurred.mockImplementation(() => { textureDuringDestroy = bgSprite.texture })
+  try {
+    engine.destroy()
+    expect(destroyBlurred).toHaveBeenCalledOnce()
+    expect(textureDuringDestroy).toBe(EMPTY_TEX)
+    expect(bgSprite.visible).toBe(false)
+    expect(assetsUnload).toHaveBeenCalledWith('./game-ui/bg_common_ptn_dot_s.png')
+    expect(typeof engine.resetCache).toBe('function')
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })

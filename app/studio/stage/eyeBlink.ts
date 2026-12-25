@@ -22,9 +22,9 @@ function walkSegments(
   while (i < segments.length) {
     const type = segments[i++]
     if (type === 1) {
-      const [, cy1, , cy2, t1, v1] = segments.slice(i, i + 6)
+      if (i + 5 >= segments.length) break
+      const cy1 = segments[i + 1], cy2 = segments[i + 3], t1 = segments[i + 4], v1 = segments[i + 5]
       i += 6
-      if (cy1 === undefined || cy2 === undefined || t1 === undefined || v1 === undefined) break
       if (visit(type, t0, v0, t1, v1, cy1, cy2)) return v1
       t0 = t1; v0 = v1
     } else if (type === 0 || type === 2 || type === 3) {

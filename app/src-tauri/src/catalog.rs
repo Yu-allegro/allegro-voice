@@ -283,7 +283,7 @@ fn occasion_groups<'a>(bucket: Vec<&'a V>, pattern: &Regex) -> Vec<(Occasion, Ve
     }
     match markers.as_slice() {
         [(_, key)] => vec![(key.clone(), bucket)],
-        [(0, a), (split, b)] if a.0 == "anniversary" && b.0 == "anniversary" && a.2 == b.2 && matches!((a.1, b.1), (22, 23) | (23, 22)) => {
+        [(_, a), (split, b)] if a.0 == "anniversary" && b.0 == "anniversary" && a.2 == b.2 && matches!((a.1, b.1), (22, 23) | (23, 22)) => {
             let mut first = bucket;
             let second = first.split_off(*split);
             vec![(a.clone(), first), (b.clone(), second)]
@@ -307,7 +307,7 @@ pub fn build(master: &V, exists: impl Fn(&str) -> bool) -> V {
     let mut plans = HashMap::new();
     let mut entries = rows(master, "systemLive2ds").iter().collect::<Vec<_>>();
     entries.sort_by_key(|e| num(e, "id"));
-    let mut windows: HashMap<_, Vec<&V>> = HashMap::new();
+    let mut windows: std::collections::BTreeMap<(u64, u64), Vec<&V>> = std::collections::BTreeMap::new();
     for &r in &entries { windows.entry((num(r, "publishedAt"), num(r, "closedAt"))).or_default().push(r) }
     let mut entry = |r: &&V| {
         let (cid, unit, full) = (num(r, "characterId"), text(r, "unit").trim(), name(num(r, "characterId"), false));
@@ -322,18 +322,30 @@ pub fn build(master: &V, exists: impl Fn(&str) -> bool) -> V {
     let holiday_add_re = Regex::new(r"^system_holiday_([0-9]{3})_add([0-9]{4})?_[0-9]{3}").unwrap();
     let holiday_old_re = Regex::new(r"^system_holiday_[0-9]{3}_([0-9]{3})(?:_[0-9]{3})?$").unwrap();
     let season_re = Regex::new(r"^system_(spring|summer|autumn|winter)_").unwrap();
-    let (mut birthday, mut used) = (vec![], HashSet::new());
-    for ((kind, id, year), mut bucket) in windows.into_values().flat_map(|rows| occasion_groups(rows, &pattern)) {
-        let (start, end, suffix) = (num(bucket[0], "publishedAt"), num(bucket[0], "closedAt"), if kind == "anniversary" { "記念日" } else { "誕生日" });
-        sort_speakers(&mut bucket);
+    let mut birthday_map: std::collections::BTreeMap<String, (String, u64, u64, String, Vec<&V>)> = std::collections::BTreeMap::new();
+    let mut used = HashSet::new();
+    for ((kind, id, year), bucket) in windows.into_values().flat_map(|rows| occasion_groups(rows, &pattern)) {
+        let suffix = if kind == "anniversary" { "記念日" } else { "誕生日" };
+        let key = format!("{kind}_{year}_{id:03}");
         used.extend(bucket.iter().map(|e| num(e, "id")));
-        birthday.push(json!({"key":format!("{kind}_{year}_{id:03}"),"title":format!("{} {year} {suffix}",name(id,true)),"year":year,"targetCharacterId":id,"accentColor":color(id),"isBirthday":true,"publishedAt":start,"closedAt":end,"entries":bucket.iter().map(&mut entry).collect::<Vec<_>>()}));
+        birthday_map
+            .entry(key)
+            .or_insert_with(|| (format!("{} {year} {suffix}", name(id, true)), year, id, color(id), Vec::new()))
+            .4
+            .extend(bucket);
+    }
+    let mut birthday = vec![];
+    for (key, (title, year, id, accent, mut bucket)) in birthday_map {
+        sort_speakers(&mut bucket);
+        let start = bucket.iter().map(|r| num(r, "publishedAt")).filter(|&ts| ts > 0).min().unwrap_or(0);
+        let end = bucket.iter().map(|r| num(r, "closedAt")).max().unwrap_or(0);
+        birthday.push(json!({"key":key,"title":title,"year":year,"targetCharacterId":id,"accentColor":accent,"isBirthday":true,"publishedAt":start,"closedAt":end,"entries":bucket.iter().map(&mut entry).collect::<Vec<_>>()}));
     }
     birthday.sort_by_key(|g| (Reverse(num(g, "publishedAt")), num(&g["entries"][0], "id")));
-    let mut rem_windows: HashMap<(u64, u64), Vec<&V>> = HashMap::new();
+    let mut rem_windows: std::collections::BTreeMap<(u64, u64), Vec<&V>> = std::collections::BTreeMap::new();
     for r in entries { if !used.contains(&num(r, "id")) { rem_windows.entry((num(r, "publishedAt"), num(r, "closedAt"))).or_default().push(r); } }
-    let mut event_groups: HashMap<String, (String, u64, &'static str, Vec<&V>)> = HashMap::new();
-    let mut home_by_char: HashMap<u64, Vec<&V>> = HashMap::new();
+    let mut event_groups: std::collections::BTreeMap<String, (String, u64, &'static str, Vec<&V>)> = std::collections::BTreeMap::new();
+    let mut home_by_char: std::collections::BTreeMap<u64, Vec<&V>> = std::collections::BTreeMap::new();
     for ((start, _), bucket) in rem_windows {
         if let Some((key, title, year, accent)) = classify_other_window(start, &bucket, &holiday_add_re, &holiday_old_re, &season_re) {
             event_groups.entry(key).or_insert_with(|| (title, year, accent, Vec::new())).3.extend(bucket);
@@ -567,5 +579,35 @@ mod tests {
             let key = text(g, "key");
             assert!(!key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'), "invalid key: {key}");
         }
+    }
+    #[test]
+    fn catalog_build_is_deterministic_dedups_birthdays_and_handles_kagamine_prefix_partvoice() {
+        // 1. Two specialSeasonId=5 windows across year boundary -> deterministic title/year across runs
+        let cross_year = json!({"systemLive2ds":[
+            {"id":10,"characterId":1,"voice":"system_special_001","specialSeasonId":5,"publishedAt":1_703_900_000_000u64,"closedAt":1_703_986_400_000u64},
+            {"id":11,"characterId":2,"voice":"system_special_002","specialSeasonId":5,"publishedAt":1_704_159_200_000u64,"closedAt":1_704_245_600_000u64}
+        ]});
+        let baseline = build(&cross_year, |_| true);
+        for _ in 0..25 {
+            assert_eq!(build(&cross_year, |_| true), baseline, "catalog::build must be 100% deterministic");
+        }
+        // 2. Two windows producing the same (birthday, 1, 2026) key must merge (no duplicate keys!)
+        let dup_bday = json!({"gameCharacters":[{"id":1,"givenName":"一歌"}],"systemLive2ds":[
+            {"id":100,"characterId":2,"voice":"system_birthday_001_add2026_001","publishedAt":1000,"closedAt":2000},
+            {"id":101,"characterId":3,"voice":"system_birthday_001_add2026_002","publishedAt":3000,"closedAt":4000}
+        ]});
+        let bcat = build(&dup_bday, |_| true);
+        let bgroups = rows(&bcat, "birthdayGroups");
+        assert_eq!(bgroups.len(), 1, "duplicate birthday keys must merge into one group");
+        assert_eq!(rows(&bgroups[0], "entries").len(), 2);
+        // 3. Kagamine anniversary window where index 0 is a partvoice_* row before system_anniversary_022/023
+        let kag = json!({"systemLive2ds":[
+            {"id":5001,"publishedAt":9000,"closedAt":9999,"characterId":22,"voice":"partvoice_01_022"},
+            {"id":5002,"publishedAt":9000,"closedAt":9999,"characterId":1,"voice":"system_anniversary_022_add2025_001"},
+            {"id":5003,"publishedAt":9000,"closedAt":9999,"characterId":1,"voice":"system_anniversary_023_add2025_001"},
+            {"id":5004,"publishedAt":9000,"closedAt":9999,"characterId":23,"voice":"partvoice_01_023"}
+        ]});
+        let kcat = build(&kag, |_| true);
+        assert_eq!(rows(&kcat, "birthdayGroups").len(), 2, "Kagamine split must handle leading partvoice row");
     }
 }

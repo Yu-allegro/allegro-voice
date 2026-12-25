@@ -19,6 +19,7 @@ async function readLuma(config: VideoEncoderConfig, data: Uint8Array) {
   let frame: VideoFrame | undefined
   const decoder = new VideoDecoder({
     output: (decoded) => {
+      frame?.close()
       frame = decoded
     },
     error: () => {}, // flush rejects on failure, triggering the raw RGBA path

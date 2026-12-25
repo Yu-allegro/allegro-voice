@@ -162,6 +162,7 @@ export class VoiceStageEngine {
   private batchAlpha?: { width: number; height: number; pass: NonNullable<ReturnType<typeof alphaPass>> }
   private initPromise: Promise<void>
   private destroyed = false
+  private dotTexLoaded = false
 
   beginBatch() { this.motions = new ResourceCache<string>(64, 8 * 1024 * 1024) }
   batchStats() {
@@ -243,8 +244,15 @@ export class VoiceStageEngine {
     renderer?.gl?.flush()
   }
 
+  private detachBgSprite() {
+    if (!this.bgSprite) return
+    this.bgSprite.texture = PIXI.Texture.EMPTY
+    this.bgSprite.visible = false
+  }
+
   private clearBlurredBg() {
     if (!this.blurredBg) return
+    if (this.bgSprite?.texture === this.blurredBg.blurred) this.detachBgSprite()
     this.blurredBg.blurred.destroy(true)
     this.blurredBg = undefined
   }
@@ -287,7 +295,12 @@ export class VoiceStageEngine {
     ])
     this.bubbleSprites = sprites
     this.renderedBubbleText = null
+    if (dotTex && this.destroyed) {
+      void PIXI.Assets.unload('./game-ui/bg_common_ptn_dot_s.png')
+      return
+    }
     if (dotTex && !this.destroyed) {
+      this.dotTexLoaded = true
       this.dotOverlay = new PIXI.TilingSprite(dotTex, STAGE_LOGICAL_WIDTH, STAGE_LOGICAL_HEIGHT)
       this.dotOverlay.alpha = 0.14
       this.bgLayer.addChild(this.dotOverlay)
@@ -396,6 +409,7 @@ export class VoiceStageEngine {
     }
     this.currentPrepared = prepared
     if (this.hdBgTex !== background) {
+      this.detachBgSprite()
       this.clearBlurredBg()
       this.hdBgTex = background
       if (this.hdBgTex && this.fallbackBgTex) {
@@ -530,7 +544,10 @@ export class VoiceStageEngine {
             if (tex !== this.customBgTex) tex.destroy(true)
             return
           }
-          this.customBgTex?.destroy(true)
+          if (this.customBgTex) {
+            this.detachBgSprite()
+            this.customBgTex.destroy(true)
+          }
           this.customBgTex = tex
           this.loadedCustomBgUrl = url
         }).catch(() => {
@@ -709,6 +726,22 @@ export class VoiceStageEngine {
     }
   }
 
+  resetCache() {
+    if (this.destroyed) return
+    this.loadSeq++
+    this.disposeModel()
+    this.detachBgSprite()
+    this.clearBlurredBg()
+    this.hdBgTex = null
+    if (this.fallbackBgTex) {
+      void PIXI.Assets.unload('./game-ui/bg_sekai.png')
+      this.fallbackBgTex = null
+    }
+    void this.loading.then(() => this.backgrounds.clear()).catch(console.error)
+    this.collectGpu()
+    this.renderFrame()
+  }
+
   destroy() {
     this.destroyed = true
     cancelAnimationFrame(this.resizeRaf)
@@ -716,9 +749,11 @@ export class VoiceStageEngine {
     this.endBatch()
     void this.loading.then(() => this.backgrounds.clear()).catch(console.error)
     this.disposeModel()
+    this.detachBgSprite()
     this.clearBlurredBg()
     this.customBgTex?.destroy(true)
     if (this.fallbackBgTex) { void PIXI.Assets.unload('./game-ui/bg_sekai.png'); this.fallbackBgTex = null }
+    if (this.dotTexLoaded) { void PIXI.Assets.unload('./game-ui/bg_common_ptn_dot_s.png'); this.dotTexLoaded = false }
     for (const tex of Object.values(this.particleTex)) tex.destroy(true)
     this.bubbleTexture.destroy(true)
     this.app.destroy(true, { children: true })

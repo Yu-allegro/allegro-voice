@@ -24,8 +24,24 @@ fn atomic(p: &std::path::Path, data: &[u8]) -> anyhow::Result<()> {
     fs::create_dir_all(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(data)?;
+    tmp.as_file().sync_all()?;
     tmp.persist(p)?;
     Ok(())
+}
+pub(crate) fn is_reparse(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & 0x400 != 0
+}
+pub(crate) fn is_local_disk_path(path: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    let mut comps = path.components();
+    let Some(Component::Prefix(prefix)) = comps.next() else {
+        return false;
+    };
+    if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
+        return false;
+    }
+    path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir))
 }
 fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
     use std::fmt::Write;
@@ -115,17 +131,17 @@ async fn save_config(paths: State<'_, Paths>, cfg: Config) -> Result<(), String>
 
 fn save_settings(file: &std::path::Path, cfg: Config) -> Result<(), String> {
     let output = std::path::Path::new(&cfg.output_dir);
-    if !output.is_absolute() {
-        return Err("导出目录须使用绝对路径".into());
+    if !is_local_disk_path(output) {
+        return Err("导出目录须使用本机磁盘绝对路径（不支持网络共享路径）".into());
     }
     if !cfg.ffmpeg_path.is_empty() && export::ffmpeg(&cfg.ffmpeg_path).is_none() {
-        return Err("请选择存在的 FFmpeg 程序（.exe 绝对路径）".into());
+        return Err("请选择本机存在的 FFmpeg 程序（ffmpeg*.exe 绝对路径）".into());
     }
     if !cfg.local_server_dir.is_empty() {
         let root = std::path::Path::new(&cfg.local_server_dir);
-        if !root.is_absolute() || !root.join("active-snapshot.json").is_file() {
+        if !is_local_disk_path(root) || !root.join("active-snapshot.json").is_file() {
             return Err(
-                "本地快照目录中未找到 active-snapshot.json，请选择快照根目录或清空此项".into(),
+                "本地快照目录中未找到 active-snapshot.json，请选择本机快照根目录或清空此项".into(),
             );
         }
     }
@@ -410,6 +426,21 @@ mod tests {
             Config { output_dir: file.to_string_lossy().into_owned(), ..config() },
         ] { assert!(save_settings(&file, invalid).is_err()); assert_eq!(saved, fs::read(&file)?); }
         assert_eq!(fs::read_dir(output)?.count(), 0);
+        Ok(())
+    }
+    #[test]
+    fn settings_rejects_unc_paths_and_non_ffmpeg_executables() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let (file, output) = (root.path().join("settings.json"), root.path().join("exports"));
+        let base = || Config { output_dir: output.to_string_lossy().into_owned(), ..Config::default() };
+        assert!(save_settings(&file, Config { output_dir: r"\\127.0.0.1\c$\pwn".into(), ..base() }).is_err());
+        assert!(save_settings(&file, Config { local_server_dir: r"\\127.0.0.1\c$\snap".into(), ..base() }).is_err());
+        assert!(save_settings(&file, Config { ffmpeg_path: r"\\127.0.0.1\c$\ffmpeg.exe".into(), ..base() }).is_err());
+        let cmd_exe = PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32\\cmd.exe");
+        if cmd_exe.is_file() {
+            assert!(export::ffmpeg(&cmd_exe.to_string_lossy()).is_none(), "cmd.exe must not be accepted as ffmpeg");
+            assert!(save_settings(&file, Config { ffmpeg_path: cmd_exe.to_string_lossy().into_owned(), ..base() }).is_err());
+        }
         Ok(())
     }
     #[test]

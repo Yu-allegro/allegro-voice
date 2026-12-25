@@ -99,3 +99,16 @@ it('only activates the last of twenty out-of-order selections', async () => {
   expect(error).not.toHaveBeenCalled()
   player.clear()
 })
+
+it('pauses audio when seek() interrupts a pending audio.play() while playing is still false', async () => {
+  const { player, error } = fixture()
+  const started = deferred()
+  play.mockReturnValue(started.promise)
+  const pending = player.toggle()
+  player.seek(1.5)
+  started.resolve()
+  await pending
+  expect(error).not.toHaveBeenCalled()
+  expect(player.playing.value).toBe(false)
+  expect(player.audio.pause).toHaveBeenCalled()
+})

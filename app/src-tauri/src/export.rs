@@ -65,12 +65,45 @@ type Encoder = (&'static str, &'static [&'static str]);
 type ProbeKey = (PathBuf, String, String);
 #[derive(Default)]
 pub struct Exports { active_job: Mutex<Option<Active>>, encoders: Mutex<std::collections::HashMap<ProbeKey, Encoder>> }
+fn is_valid_ffmpeg_exe(p: &Path) -> bool {
+    crate::is_local_disk_path(p)
+        && p.is_file()
+        && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        && p.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.to_ascii_lowercase().starts_with("ffmpeg"))
+}
+fn validate_output_leaf(out: &Path, ext: &str) -> Result<()> {
+    ensure!(crate::is_local_disk_path(out), "导出路径无效");
+    let name = out
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .context("导出文件名无效")?;
+    ensure!(
+        !name.ends_with(['.', ' '])
+            && !name.chars().any(|c| c.is_control() || "<>:\"/\\|?*".contains(c)),
+        "导出文件名包含不支持的字符"
+    );
+    let stem = name.split('.').next().unwrap_or(name).trim_end().to_ascii_lowercase();
+    let reserved = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
+        || stem.strip_prefix("com").or_else(|| stem.strip_prefix("lpt")).is_some_and(|rest| {
+            let mut chars = rest.chars();
+            matches!(chars.next(), Some('1'..='9' | '¹' | '²' | '³')) && chars.next().is_none()
+        });
+    ensure!(!reserved, "导出文件名不能使用系统保留名称");
+    ensure!(out.extension().is_some_and(|v| v == ext), "导出文件名扩展名无效");
+    Ok(())
+}
 pub fn ffmpeg(path: &str) -> Option<PathBuf> {
     if !path.trim().is_empty() {
         let p = PathBuf::from(path.trim());
-        return (p.is_absolute() && p.is_file() && p.extension()?.eq_ignore_ascii_case("exe")).then_some(p);
+        return is_valid_ffmpeg_exe(&p).then_some(p);
     }
-    env::split_paths(&env::var_os("PATH")?).filter(|p| p.is_absolute()).map(|p| p.join("ffmpeg.exe")).find(|p| p.is_file())
+    env::split_paths(&env::var_os("PATH")?)
+        .filter(|p| crate::is_local_disk_path(p))
+        .map(|p| p.join("ffmpeg.exe"))
+        .find(|p| is_valid_ffmpeg_exe(p))
 }
 fn cmd(p: &Path) -> Command {
     let mut c = Command::new(p);
@@ -133,8 +166,6 @@ impl Exports {
     pub fn start(&self, paths: &Paths, opt: Options) -> Result<Value> {
         ensure!(!self.active(), "已有导出任务");
         ensure!(!crate::update::installing(), "正在更新，请重启后再导出");
-        let cfg = paths.load().map_err(anyhow::Error::msg)?;
-        let exe = ffmpeg(&cfg.ffmpeg_path).context("未找到 FFmpeg，请在设置中指定路径")?;
         let (w, h) = (opt.width, opt.height);
         ensure!(
             (16..=7680).contains(&w)
@@ -154,6 +185,12 @@ impl Exports {
             ext != "mp4" || (w % 2 == 0 && h % 2 == 0),
             "MP4 需要偶数尺寸"
         );
+        let out = opt.output_path;
+        validate_output_leaf(&out, ext)?;
+        let dir = out.parent().context("无输出目录")?;
+        paths.check_output(dir)?;
+        let cfg = paths.load().map_err(anyhow::Error::msg)?;
+        let exe = ffmpeg(&cfg.ffmpeg_path).context("未找到 FFmpeg，请在设置中指定路径")?;
         let audio = opt.audio_path.canonicalize()?;
         ensure!(
             audio.starts_with(
@@ -164,13 +201,6 @@ impl Exports {
             ) && audio.extension().is_some_and(|s| s == "wav"),
             "无效的语音路径"
         );
-        let out = opt.output_path;
-        ensure!(
-            out.extension().is_some_and(|v| v == ext) && out.is_absolute(),
-            "导出路径无效"
-        );
-        let dir = out.parent().context("无输出目录")?;
-        paths.check_output(dir)?;
         let mut rnd = [0u8; 8];
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut rnd)
             .map_err(|_| anyhow::anyhow!("无法生成任务编号"))?;
@@ -483,6 +513,35 @@ mod tests {
             let audio = &serde_json::from_slice::<Value>(&metadata.stdout)?["streams"][1];
             assert_eq!((audio["start_pts"].as_i64(), audio["time_base"].as_str(), audio["duration_ts"].as_i64()), (Some(0), Some("1/44100"), Some(23 * 1470)));
         }
+        Ok(())
+    }
+    #[test]
+    fn export_start_rejects_ntfs_ads_and_windows_reserved_leaf_names() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths { data: temp.path().join("data"), output: temp.path().join("out"), smoke: false, smoke_group: false };
+        let wav = paths.data.join("data-cache/unpacked/voices/test/a.wav");
+        fs::create_dir_all(wav.parent().unwrap())?;
+        let spec = hound::WavSpec { channels: 1, sample_rate: 44100, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut w = hound::WavWriter::create(&wav, spec)?;
+        for _ in 0..4410 { w.write_sample(0i16)?; }
+        w.finalize()?;
+        fs::create_dir_all(&paths.output)?;
+        let exports = Exports::default();
+        for bad_name in ["innocent.txt:hidden.mp4", "CON.mp4", "NUL.mp4", "COM1.mp4", "LPT9.mp4", "bad..mp4 "] {
+            let opt = Options {
+                width: 64, height: 64, fps: 30, format: "mp4".into(),
+                audio_path: wav.clone(), output_path: paths.output.join(bad_name),
+                total_frames: 10, hardware: false, encoded_color: None,
+            };
+            let err = exports.start(&paths, opt);
+            assert!(err.is_err(), "expected export::start to reject {bad_name:?}");
+            // Must reject BEFORE checking/requiring FFmpeg or spawning anything
+            let msg = format!("{:#}", err.unwrap_err());
+            assert!(msg.contains("文件名") || msg.contains("路径"), "expected filename/path validation error for {bad_name:?}, got: {msg}");
+        }
+        // export::ffmpeg must reject non-ffmpeg executables and UNC paths
+        assert!(ffmpeg(r"C:\Windows\System32\cmd.exe").is_none(), "ffmpeg() must reject non-ffmpeg .exe");
+        assert!(ffmpeg(r"\\evil-host\share\ffmpeg.exe").is_none(), "ffmpeg() must reject UNC ffmpeg path");
         Ok(())
     }
 }

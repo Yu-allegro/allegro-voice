@@ -36,6 +36,23 @@ impl AssetSource {
         }
     }
 }
+const MAX_VERSION_BYTES: u64 = 64 * 1024;
+const MAX_GAME_INFO_BYTES: u64 = 256 * 1024;
+const MAX_TABLE_BYTES: u64 = 32 << 20;
+const MAX_MANIFEST_BYTES: u64 = 64 << 20;
+
+fn read_bounded(resp: reqwest::blocking::Response, limit: u64, label: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    resp.take(limit + 1).read_to_end(&mut buf)?;
+    ensure!(buf.len() as u64 <= limit, "{label}响应超过大小上限");
+    Ok(buf)
+}
+
+fn read_json_bounded(resp: reqwest::blocking::Response, limit: u64, label: &str) -> Result<V> {
+    let bytes = read_bounded(resp, limit, label)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
 const TABLES: [&str; 6] = ["systemLive2ds", "gameCharacters", "character2ds", "costume2ds", "costume2dGroups", "characterArchiveVoices"];
 fn optional_table(t: &str) -> bool { matches!(t, "costume2dGroups" | "characterArchiveVoices") }
 #[derive(Default, Copy, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -71,7 +88,8 @@ impl MasterSource {
     fn version(self, client: &Client) -> Result<V> { self.version_for(client, Duration::from_secs(18)) }
     fn version_for(self, client: &Client, timeout: Duration) -> Result<V> {
         let file = if self == Self::Kotori { "versions.json" } else { "versions/current_version.json" };
-        self.normalize(client.get(format!("{}/{file}", self.url())).timeout(timeout).send()?.error_for_status()?.json::<V>()?)
+        let resp = client.get(format!("{}/{file}", self.url())).timeout(timeout).send()?.error_for_status()?;
+        self.normalize(read_json_bounded(resp, MAX_VERSION_BYTES, "版本信息")?)
     }
 }
 fn segment(value: &str) -> Result<&str> {
@@ -192,7 +210,8 @@ impl Remote {
             req.header("X-App-Version", app).header("X-App-Hash", hash)
                 .header("X-OS", "android").header("X-Platform", "Android").header("Accept", "application/octet-stream")
         };
-        let info = packed(headers(client.get(format!("https://game-version.sekai.colorfulpalette.org/{app}/{hash}"))).send()?.error_for_status()?.bytes()?.to_vec())?;
+        let info_resp = headers(client.get(format!("https://game-version.sekai.colorfulpalette.org/{app}/{hash}"))).send()?.error_for_status()?;
+        let info = packed(read_bounded(info_resp, MAX_GAME_INFO_BYTES, "游戏版本信息")?)?;
         let profile = segment(info["profile"].as_str().or_else(|| current["systemProfile"].as_str()).unwrap_or("production"))?;
         let host = segment(text(&info, "assetbundleHostHash"))?;
         let signed = headers(client.post("https://issue.sekai.colorfulpalette.org/api/signature")).header("Content-Type", "application/octet-stream").body(Vec::new()).send()?.error_for_status()?;
@@ -204,9 +223,10 @@ impl Remote {
     }
     fn manifest(&self, v: &V) -> Result<Vec<u8>> {
         let (a, h) = (segment(text(v, "assetVersion"))?, segment(text(v, "assetHash"))?);
-        Ok(self.client.get(format!("{}-info.sekai.colorfulpalette.org/api/version/{a}/{h}/os/android", self.base))
+        let resp = self.client.get(format!("{}-info.sekai.colorfulpalette.org/api/version/{a}/{h}/os/android", self.base))
             .header(reqwest::header::COOKIE, self.grant.clone()).header("Accept", "application/octet-stream")
-            .timeout(Duration::from_secs(90)).send()?.error_for_status()?.bytes()?.to_vec())
+            .timeout(Duration::from_secs(90)).send()?.error_for_status()?;
+        read_bounded(resp, MAX_MANIFEST_BYTES, "资源索引")
     }
 }
 #[derive(Default)]
@@ -236,9 +256,17 @@ impl Origins {
 
 type AudioTracks = Arc<Vec<cridecoder::acb::DecodedAcbTrack>>;
 
+#[derive(Default)]
+struct AudioCache {
+    item: Option<(String, AudioTracks)>,
+    deadline: Option<std::time::Instant>,
+    waiter: bool,
+}
+
 pub struct Library {
     pub dir: PathBuf,
     pub catalog: V,
+    entry_index: HashMap<u64, (bool, usize, usize)>,
     version: V,
     preferred: MasterSource,
     version_source: Option<MasterSource>,
@@ -250,19 +278,53 @@ pub struct Library {
     mirror: Mutex<Option<Arc<mirror::Mirror>>>,
     remote: Mutex<Option<Arc<Remote>>>,
     locks: ResourceLocks,
-    pub audio: Arc<Mutex<Option<(String, AudioTracks)>>>,
-    audio_gen: Arc<std::sync::atomic::AtomicU64>,
+    audio: Arc<Mutex<AudioCache>>,
 }
 impl Library {
+    pub fn get_audio(&self, key: &str) -> Option<AudioTracks> {
+        let mut cache = self.audio.acquire();
+        if cache.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            cache.item = None;
+            cache.deadline = None;
+            return None;
+        }
+        cache.item.as_ref().filter(|v| v.0 == key).map(|v| v.1.clone())
+    }
+    pub fn clear_audio(&self) {
+        let mut cache = self.audio.acquire();
+        cache.item = None;
+        cache.deadline = None;
+    }
     pub fn store_audio(&self, key: String, tracks: AudioTracks) {
-        use std::sync::atomic::Ordering;
-        let gen = self.audio_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        *self.audio.acquire() = Some((key, tracks));
-        let (audio, gen_ref) = (self.audio.clone(), self.audio_gen.clone());
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(8));
-            if gen_ref.load(Ordering::Relaxed) == gen { *audio.acquire() = None; }
-        });
+        let mut cache = self.audio.acquire();
+        cache.item = Some((key, tracks));
+        cache.deadline = Some(std::time::Instant::now() + Duration::from_secs(8));
+        if !cache.waiter {
+            cache.waiter = true;
+            let audio = self.audio.clone();
+            std::thread::spawn(move || loop {
+                let wait = {
+                    let mut guard = audio.acquire();
+                    match guard.deadline {
+                        Some(d) => {
+                            let now = std::time::Instant::now();
+                            if now >= d {
+                                guard.item = None;
+                                guard.deadline = None;
+                                guard.waiter = false;
+                                return;
+                            }
+                            d.saturating_duration_since(now)
+                        }
+                        None => {
+                            guard.waiter = false;
+                            return;
+                        }
+                    }
+                };
+                std::thread::sleep(wait);
+            });
+        }
     }
     pub fn load(dir: &Path, local: &str, mode: &str) -> Result<Self> {
         Self::load_with_source(dir, local, mode, None, AssetSource::default())
@@ -318,10 +380,12 @@ impl Library {
                     if rows.as_array().is_some_and(|r| !r.is_empty()) { return Ok((rows, "cache".into())); }
                     for (i, &source) in order.iter().enumerate() {
                         if i != 0 && !*compatible[i].get_or_init(|| source.version(client).is_ok_and(|v| v["dataVersion"] == ver["dataVersion"] && v["assetVersion"] == ver["assetVersion"])) { continue; }
-                        if let Ok(rows) = retry(|| client.get(source.table_url(t)).send()?.error_for_status()?.json::<V>()) {
-                            if rows.as_array().is_some_and(|r| !r.is_empty()) {
-                                atomic(&path, &serde_json::to_vec(&rows)?)?;
-                                return Ok((rows, json!(source).as_str().unwrap_or_default().to_owned()));
+                        if let Ok(resp) = retry(|| client.get(source.table_url(t)).send()?.error_for_status()) {
+                            if let Ok(rows) = read_json_bounded(resp, MAX_TABLE_BYTES, t) {
+                                if rows.as_array().is_some_and(|r| !r.is_empty()) {
+                                    atomic(&path, &serde_json::to_vec(&rows)?)?;
+                                    return Ok((rows, json!(source).as_str().unwrap_or_default().to_owned()));
+                                }
                             }
                         }
                     }
@@ -356,6 +420,18 @@ impl Library {
         }
         ensure!(master["systemLive2ds"].as_array().is_some_and(|r| !r.is_empty()) || mode == "resume", "语音列表为空");
         let catalog = catalog::build(&master, |n| hashes.is_empty() || hashes.contains_key(n));
+        let mut entry_index = HashMap::new();
+        for (is_bday, key) in [(true, "birthdayGroups"), (false, "otherGroups")] {
+            if let Some(groups) = catalog[key].as_array() {
+                for (gi, g) in groups.iter().enumerate() {
+                    if let Some(items) = g["entries"].as_array() {
+                        for (ei, e) in items.iter().enumerate() {
+                            entry_index.entry(num(e, "id")).or_insert((is_bday, gi, ei));
+                        }
+                    }
+                }
+            }
+        }
         drop(master);
         if mode != "resume" {
             let mut pref = if let Some(p) = &snapshot { json!({"mode":"local","root":local,"id":p.file_name().unwrap().to_string_lossy(),"public":saved["public"]}) } else { json!({"mode":"public","public":ver}) };
@@ -363,10 +439,10 @@ impl Library {
             atomic(&dir.join("library.json"), &serde_json::to_vec(&pref)?)?
         }
         Ok(Self {
-            dir: dir.into(), catalog, version: ver, preferred, version_source, snapshot, hashes,
+            dir: dir.into(), catalog, entry_index, version: ver, preferred, version_source, snapshot, hashes,
             asset_source: Mutex::new(asset_source), measurements: Mutex::new(measurements), activity,
             mirror: Mutex::new(mirror.map(Arc::new)), remote: Mutex::new(remote.map(Arc::new)),
-            locks: ResourceLocks::default(), audio: Arc::new(Mutex::new(None)), audio_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            locks: ResourceLocks::default(), audio: Arc::new(Mutex::new(AudioCache::default())),
         })
     }
     pub fn source_info(&self, test: bool) -> Result<V> {
@@ -381,7 +457,9 @@ impl Library {
     pub fn resource_lock(&self, key: &Path) -> Arc<Mutex<()>> { self.locks.get(key) }
     pub fn groups(&self) -> impl Iterator<Item = &V> { ["birthdayGroups", "otherGroups"].into_iter().flat_map(|k| self.catalog[k].as_array().into_iter().flatten()) }
     pub fn entry(&self, id: u64) -> Result<&V> {
-        self.groups().flat_map(|g| g["entries"].as_array().into_iter().flatten()).find(|e| num(e, "id") == id).context("找不到语音")
+        let &(is_bday, gi, ei) = self.entry_index.get(&id).context("找不到语音")?;
+        let key = if is_bday { "birthdayGroups" } else { "otherGroups" };
+        self.catalog[key].get(gi).and_then(|g| g["entries"].get(ei)).context("找不到语音")
     }
     pub fn status(&self, local: &str, ffmpeg: Option<PathBuf>) -> V {
         json!({"versionSource":self.version_source.filter(|_|self.snapshot.is_none()),"ready":self.groups().next().is_some(),"mode":if self.snapshot.is_some(){"local"}else{"public"},"dataVersion":text(&self.version,"dataVersion"),"assetVersion":text(&self.version,"assetVersion"),"appVersion":text(&self.version,"appVersion"),"localServerDir":local,"hasLocalServer":!local.is_empty()&&Path::new(local).join("active-snapshot.json").is_file(),"bundleCount":self.hashes.len(),"ffmpegAvailable":ffmpeg.is_some(),"ffmpegPath":ffmpeg})
@@ -470,18 +548,27 @@ mod network_check {
 
 // Import only resource directories. Keep the old profile and active library untouched.
 fn copy_assets(source: &Path, target: &Path) -> Result<()> {
-    if !source.is_dir() || source.symlink_metadata()?.file_type().is_symlink() {
+    copy_assets_depth(source, target, 0)
+}
+fn copy_assets_depth(source: &Path, target: &Path, depth: usize) -> Result<()> {
+    ensure!(depth <= 32, "旧版缓存目录层级过深");
+    let Ok(meta) = source.symlink_metadata() else { return Ok(()); };
+    if !meta.is_dir() || meta.file_type().is_symlink() || crate::is_reparse(&meta) {
         return Ok(());
     }
     std::fs::create_dir_all(target)?;
     for row in std::fs::read_dir(source)? {
         let row = row?;
-        let ty = row.file_type()?;
+        let path = row.path();
+        let entry_meta = path.symlink_metadata()?;
+        if entry_meta.file_type().is_symlink() || crate::is_reparse(&entry_meta) {
+            continue;
+        }
         let dest = target.join(row.file_name());
-        if ty.is_dir() {
-            copy_assets(&row.path(), &dest)?
-        } else if ty.is_file() && !dest.exists() {
-            let mut src = std::fs::File::open(row.path())?;
+        if entry_meta.is_dir() {
+            copy_assets_depth(&path, &dest, depth + 1)?
+        } else if entry_meta.is_file() && !dest.exists() {
+            let mut src = std::fs::File::open(&path)?;
             let mut tmp = tempfile::NamedTempFile::new_in(target)?;
             std::io::copy(&mut src, &mut tmp)?;
             tmp.persist_noclobber(&dest)?;
@@ -699,5 +786,35 @@ mod tests {
         assert!(Library::load(&dir, local, "local").is_err());
         assert!(Library::load(&dir, local, "resume")?.entry(2).is_ok());
         Ok(())
+    }
+    #[test]
+    fn copy_assets_skips_ntfs_junctions_and_library_entry_matches_all_ids() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let src = temp.path().join("src");
+        let dst = temp.path().join("dst");
+        let outside = temp.path().join("outside_secret");
+        fs::create_dir_all(&src)?;
+        fs::create_dir_all(&outside)?;
+        fs::write(outside.join("secret.json"), b"top-secret")?;
+        let junc = src.join("escape_link");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&outside)
+            .status()?;
+        assert!(status.success(), "mklink /J failed");
+        copy_assets(&src, &dst)?;
+        assert!(!dst.join("escape_link/secret.json").exists(), "copy_assets must NOT follow NTFS junctions");
+        Ok(())
+    }
+    #[test]
+    fn mirror_validate_bundle_rejects_corrupt_and_truncated_payloads() {
+        assert!(mirror::validate_bundle(b"", None, false).is_err());
+        assert!(mirror::validate_bundle(b"NotUnityFS\0\0\0\0\0\0\0\0", None, false).is_err());
+        // Valid header with declared size mismatch
+        let mut bad_len = b"UnityFS\0\0\0\0\x085.x.x\00.0.0\0".to_vec();
+        bad_len.extend_from_slice(&(999999u64).to_be_bytes());
+        bad_len.extend_from_slice(&[0u8; 16]);
+        assert!(mirror::validate_bundle(&bad_len, None, false).is_err());
     }
 }

@@ -90,7 +90,24 @@ export async function encodeCanvas(
       }
       if (chunks.length >= 12 || bytes >= 1024 * 1024 || (f + 1) % 12 === 0) await submit()
     }
-    await encoder.flush()
+    const flushPromise = Promise.resolve(encoder.flush())
+    void flushPromise.catch(() => {})
+    await new Promise<void>((resolve, reject) => {
+      let settled = false
+      const deadline = performance.now() + 15000
+      const done = (fn: () => void) => {
+        if (settled) return
+        settled = true
+        clearInterval(watch)
+        fn()
+      }
+      const watch = setInterval(() => {
+        if (cancelled()) done(resolve)
+        else if (failure) done(() => reject(failure))
+        else if (performance.now() >= deadline) done(() => reject(Error('显卡未返回全部画面')))
+      }, 25)
+      flushPromise.then(() => done(resolve), err => done(() => reject(err)))
+    })
     if (failure) throw failure
     if (cancelled()) return
     if (sent + chunks.length !== totalFrames) throw Error('显卡未返回全部画面')

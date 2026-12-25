@@ -109,3 +109,29 @@ it('reports only the current run and drains cancellation before retry', async ()
   expect(report.value).toContain('绘制 11 毫秒')
   expect(report.value).not.toContain('已停止')
 })
+
+it('drains in-flight batch prefetch before exiting on cancel and skips checkpoint on empty group', async () => {
+  const { job, ctx, cancelJob } = fixture()
+  let prefetchFinished = false
+  let releasePrefetch!: () => void
+  const secondGate = new Promise<void>(r => { releasePrefetch = r })
+  prepare.mockImplementation(async (id: number) => {
+    if (id === 2) {
+      await secondGate
+      prefetchFinished = true
+    }
+    return prepared(id)
+  })
+  render.mockImplementationOnce(async () => {
+    cancelJob()
+    setTimeout(() => releasePrefetch(), 20)
+    throw Error('cancelled')
+  })
+  await job('all')
+  expect(prefetchFinished).toBe(true)
+
+  call.mockClear()
+  ctx.group.value = { key: 'empty', entries: [] } as unknown as VoiceGroup
+  await job('all')
+  expect(call).not.toHaveBeenCalledWith('checkpoint', expect.anything())
+})

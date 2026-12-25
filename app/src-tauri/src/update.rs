@@ -185,13 +185,12 @@ fn backup_digest(exe: &Path) -> Result<String> {
     Ok(hash_stream(file, MAX_BYTES, |_, _| Ok(()))?.1)
 }
 fn prune(dir: &Path) -> Result<()> {
-    use std::os::windows::fs::MetadataExt;
     let mut backups = vec![];
     for entry in fs::read_dir(dir)?.flatten() {
         let path = entry.path();
         if !entry.file_name().to_string_lossy().starts_with("Studio-backup-2.") { continue; }
         let (marker, exe) = (path.join(".studio-backup"), path.join("AllegroVoice.exe"));
-        if [&path, &marker, &exe].iter().any(|p| !p.symlink_metadata().is_ok_and(|m| m.file_attributes() & 0x400 == 0)) { continue; }
+        if [&path, &marker, &exe].iter().any(|p| !p.symlink_metadata().is_ok_and(|m| !crate::is_reparse(&m))) { continue; }
         let meta = marker.metadata()?;
         if meta.len() == 64 && exe.is_file() { backups.push((meta.modified()?, path)); }
     }

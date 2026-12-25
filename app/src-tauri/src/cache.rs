@@ -1,13 +1,9 @@
 //! Inspect the application cache only. Keep the pinned public catalog even
 //! when a local snapshot is selected, and never traverse Windows junctions.
-use crate::{read_json, text};
+use crate::{is_reparse as reparse, read_json, text};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
-use std::{fs, os::windows::fs::MetadataExt, path::Path};
-
-fn reparse(m: &fs::Metadata) -> bool {
-    m.file_attributes() & 0x400 != 0
-}
+use std::{fs, path::Path};
 
 #[derive(Default)]
 struct Stats {

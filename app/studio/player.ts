@@ -43,7 +43,7 @@ export function usePlayer(error: (message: unknown) => void) {
     if (time.value < p.lipSync.durationSec) {
       try { await audio.play() } catch (e) { if (turn === transport) error(e); return }
     }
-    if (turn !== transport) return
+    if (turn !== transport) { audio.pause(); return }
     playing.value = true; last = performance.now()
     cancelAnimationFrame(frame); frame = requestAnimationFrame(tick)
   }

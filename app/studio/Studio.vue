@@ -57,7 +57,17 @@ const sidebarRef = ref<InstanceType<typeof LibrarySidebar>>()
 
 const queryTokens = computed(() => tokenizeQuery(q.value))
 const hasQuery = computed(() => queryTokens.value.length > 0)
-const searchIndex = computed(() => (hasQuery.value ? buildCatalogSearchIndex(data.value) : EMPTY_SEARCH_INDEX))
+let cachedSearchData: CatalogData | undefined
+let cachedSearchIdx = EMPTY_SEARCH_INDEX
+const searchIndex = computed(() => {
+  const current = data.value
+  if (!current) return EMPTY_SEARCH_INDEX
+  if (cachedSearchData === current) return cachedSearchIdx
+  if (!hasQuery.value) return EMPTY_SEARCH_INDEX
+  cachedSearchData = current
+  cachedSearchIdx = buildCatalogSearchIndex(current)
+  return cachedSearchIdx
+})
 const activeFilters = computed(() => ({ characterId: characterFilter.value, unit: unitFilter.value }))
 const filtered = computed(() => characterFilter.value !== null || unitFilter.value !== null)
 const hasCriteria = computed(() => filtered.value || hasQuery.value)
@@ -237,7 +247,7 @@ async function saved(c: Config) {
     if (data.value) data.value = { ...data.value, status }
   } catch (e) { fail(e) }
 }
-const cleared = () => { selection++; clear(); cached.value.clear() }
+const cleared = () => { selection++; clear(); cached.value.clear(); engine.value?.resetCache() }
 async function background(id: BackgroundPreset) {
   if (id !== 'custom') { bg.value = id; return }
   picking.value = true
@@ -292,7 +302,7 @@ function key(e: KeyboardEvent) {
   }
   if (installing.value || working.value || onboarding.value || settings.value || e.ctrlKey || e.altKey || e.metaKey) return
   if (lock.value || (loading.value && e.key !== 'ArrowUp' && e.key !== 'ArrowDown') ||
-      (e.target as HTMLElement).matches('textarea,input,select,button:focus-visible')) return
+      (e.target instanceof Element && e.target.matches('textarea,input,select,button:focus-visible'))) return
   if (!e.repeat && e.key === '/') {
     e.preventDefault(); left.value = true
     void nextTick(() => sidebarRef.value?.focusSearch()).catch(fail)

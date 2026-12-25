@@ -78,6 +78,7 @@ export function useExportJob(ctx: Context) {
     const failed = new Set<number>(start ? checkpoint.value?.failed : [])
     const indices = queue.map((_, i) => i).filter(i => i >= start || failed.has(i))
     let done = start - failed.size, next = start, stage = player.engine.value, exportError = false
+    let pending: ReturnType<typeof prefetch> | undefined
     const started = performance.now(), rows: string[] = [], ms = (n: number) => Math.round(n) + ' 毫秒'
 
     report.value = ''; right.value = true; cancel.value = false; controller = new AbortController()
@@ -115,8 +116,7 @@ export function useExportJob(ctx: Context) {
         tell(`${cancel.value ? '已停止' : '缓存完成'} · ${done}/${queue.length}` + (failures.value.length ? ` · 跳过 ${failures.value.length} 条` : ''), !!failures.value.length)
         return done
       }
-      if (batch && !start) await saveProgress({ ...batch, next: 0 })
-      let pending: ReturnType<typeof prefetch> | undefined
+      if (batch && !start && queue.length > 0) await saveProgress({ ...batch, next: 0 })
       for (const [pos, i] of indices.entries()) {
         if (cancel.value) break
         const e = queue[i]
@@ -166,6 +166,7 @@ export function useExportJob(ctx: Context) {
       if (cancel.value) tell(`已取消，已完成 ${done}/${queue.length} 条`)
       else { exportError = true; tell(`${busy.value} · ${err}`, true) }
     } finally {
+      if (pending) await pending.catch(() => {})
       const stats = batch ? stage?.batchStats() : undefined
       try {
         if (batch) stage?.endBatch()

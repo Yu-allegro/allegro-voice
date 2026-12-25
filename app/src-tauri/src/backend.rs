@@ -26,11 +26,58 @@ pub fn supervise(child: &Child) -> std::io::Result<OwnedHandle> {
 pub struct Backend { catalog: Mutex<Option<Arc<Library>>>, load: Mutex<()>, cache: std::sync::RwLock<()> }
 impl Paths {
     pub fn check_output(&self, dir: &Path) -> Result<()> {
+        use std::path::Component;
         let cfg = self.load().map_err(anyhow::Error::msg)?;
-        let base = if cfg.output_dir.is_empty() { self.output.clone() } else { cfg.output_dir.into() };
-        ensure!(base.is_absolute() && dir.starts_with(&base) && !dir.components().any(|c| matches!(c, std::path::Component::ParentDir)), "请在设置中选择导出目录");
-        std::fs::create_dir_all(dir)?;
-        ensure!(dir.canonicalize()?.starts_with(base.canonicalize()?), "导出路径无效");
+        let base: std::path::PathBuf = if cfg.output_dir.is_empty() { self.output.clone() } else { cfg.output_dir.into() };
+        ensure!(crate::is_local_disk_path(&base) && crate::is_local_disk_path(dir), "请在设置中选择有效的本机导出目录");
+        let norm_comp = |c: Component<'_>| -> Option<String> {
+            match c {
+                Component::Prefix(p) => Some(p.as_os_str().to_string_lossy().to_ascii_lowercase()),
+                Component::RootDir => Some("/".into()),
+                Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+                Component::CurDir => None,
+                Component::ParentDir => Some("..".into()),
+            }
+        };
+        let base_parts: Vec<String> = base.components().filter_map(norm_comp).collect();
+        let dir_parts: Vec<(String, Component<'_>)> = dir.components()
+            .filter_map(|c| norm_comp(c).map(|k| (k, c)))
+            .collect();
+        ensure!(
+            dir_parts.len() >= base_parts.len()
+                && base_parts.iter().zip(dir_parts.iter()).all(|(a, (b, _))| a == b),
+            "请在设置中选择导出目录"
+        );
+        std::fs::create_dir_all(&base)?;
+        ensure!(!crate::is_reparse(&base.symlink_metadata()?), "导出根目录不能是链接");
+        let canon_base = base.canonicalize()?;
+        let mut cur = canon_base.clone();
+        let mut missing_idx = None;
+        let rel = &dir_parts[base_parts.len()..];
+        for (i, (_, comp)) in rel.iter().enumerate() {
+            let Component::Normal(seg) = comp else { bail!("导出路径无效"); };
+            let next = cur.join(seg);
+            match next.symlink_metadata() {
+                Ok(meta) => {
+                    ensure!(!crate::is_reparse(&meta) && meta.is_dir(), "导出路径无效");
+                    cur = next.canonicalize()?;
+                    ensure!(cur.starts_with(&canon_base), "导出路径无效");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    missing_idx = Some(i);
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if let Some(start) = missing_idx {
+            for (_, comp) in &rel[start..] {
+                let Component::Normal(seg) = comp else { bail!("导出路径无效"); };
+                cur.push(seg);
+                std::fs::create_dir(&cur)?;
+            }
+        }
+        ensure!(cur.canonicalize()?.starts_with(&canon_base), "导出路径无效");
         Ok(())
     }
 }
@@ -54,7 +101,7 @@ fn dispatch(app: &tauri::AppHandle, op: &str, args: Value) -> Result<Value> {
             _ => bail!("未知清理范围"),
         };
         if let Some(lib) = backend.catalog.acquire().as_ref() {
-            *lib.audio.acquire() = None;
+            lib.clear_audio();
         }
         return crate::cache::inspect(&dir, Some(all));
     }
@@ -235,6 +282,61 @@ fn revalidate_repaired_asset() -> Result<()> {
     crate::atomic(&path, b"repaired")?;
     assert_eq!(read_asset(root, "a.png", Some(&old.tag))?.bytes.unwrap(), b"repaired");
     assert!(read_asset(root, "%2e%2e/a.png", None).is_err());
+    Ok(())
+}
+#[test]
+fn check_output_blocks_junction_escape_without_creating_external_dirs_and_handles_drive_case() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().join("exports");
+    let external = temp.path().join("outside");
+    std::fs::create_dir_all(&base)?;
+    std::fs::create_dir_all(&external)?;
+    let link = base.join("junc");
+    let status = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(&external)
+        .status()?;
+    assert!(status.success(), "mklink /J failed");
+    let paths = Paths { data: temp.path().join("data"), output: base.clone(), smoke: false, smoke_group: false };
+    let escaped = link.join("created_outside");
+    assert!(paths.check_output(&escaped).is_err());
+    assert!(!external.join("created_outside").exists(), "check_output must NOT create directories through a junction before rejecting");
+    // Internal junction pointing inside base must STILL be blocked by !is_reparse(&meta)
+    let real_in = base.join("real_inside");
+    let link_in = base.join("junc_inside");
+    std::fs::create_dir_all(&real_in)?;
+    let status_in = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&link_in)
+        .arg(&real_in)
+        .status()?;
+    assert!(status_in.success(), "internal mklink /J failed");
+    assert!(paths.check_output(&link_in).is_err(), "check_output must reject even internal reparse points/junctions");
+    // Root output_dir itself being a junction must also be rejected
+    let base_link = temp.path().join("base_junc");
+    let status_root = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&base_link)
+        .arg(&base)
+        .status()?;
+    assert!(status_root.success(), "root mklink /J failed");
+    let root_junc_paths = Paths { data: temp.path().join("data_rj"), output: base_link.clone(), smoke: false, smoke_group: false };
+    assert!(root_junc_paths.check_output(&base_link.join("sub")).is_err(), "check_output must reject junction as root output_dir");
+    // Consecutive identical missing segments (e.g. a/a) must create nested directories cleanly
+    let dup_nested = base.join("2026").join("2026");
+    assert!(paths.check_output(&dup_nested).is_ok(), "check_output must support nested identical segments");
+    assert!(dup_nested.is_dir());
+    // UNC output_dir / dir must be rejected by is_local_disk_path
+    let unc_paths = Paths { data: temp.path().join("data_unc"), output: std::path::PathBuf::from(r"\\127.0.0.1\c$\sekai_unc_out"), smoke: false, smoke_group: false };
+    assert!(unc_paths.check_output(Path::new(r"\\127.0.0.1\c$\sekai_unc_out\sub")).is_err(), "check_output must reject UNC paths");
+    // Case-insensitive Windows drive letter check (d:\... vs D:\...)
+    let base_str = base.to_string_lossy();
+    if let Some(rest) = base_str.strip_prefix(|c: char| c.is_ascii_uppercase()) {
+        let lower_drive = format!("{}{rest}", base_str.chars().next().unwrap().to_ascii_lowercase());
+        let sub = std::path::PathBuf::from(lower_drive).join("valid_sub");
+        assert!(paths.check_output(&sub).is_ok(), "check_output should allow case-different drive letter on Windows");
+    }
     Ok(())
 }
 pub fn asset(ctx: tauri::UriSchemeContext<'_, tauri::Wry>, req: tauri::http::Request<Vec<u8>>, responder: tauri::UriSchemeResponder) {

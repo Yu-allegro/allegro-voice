@@ -20,12 +20,15 @@ use unity_rs_core::{
 };
 fn hash(s: &str) -> String { hex_lower(Sha1::digest(s))[..12].into() }
 fn filename(s: &str) -> String {
-    let clean: String = s.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+    let clean: String = s.chars().map(|c| if c.is_control() || "<>:\"/\\|?*#%".contains(c) { '_' } else { c }).collect();
     let clean = clean.trim().trim_end_matches(['.', ' ']);
     if clean.is_empty() { return "_".into(); }
     let stem = clean.split('.').next().unwrap_or(clean).trim_end().to_ascii_lowercase();
     let reserved = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
-        || (stem.starts_with("com") || stem.starts_with("lpt")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit() && stem.as_bytes()[3] != b'0';
+        || stem.strip_prefix("com").or_else(|| stem.strip_prefix("lpt")).is_some_and(|rest| {
+            let mut chars = rest.chars();
+            matches!(chars.next(), Some('1'..='9' | '¹' | '²' | '³')) && chars.next().is_none()
+        });
     if reserved { format!("_{clean}") } else { clean.to_owned() }
 }
 fn url(rel: &str) -> String { format!("http://voice.localhost/{rel}") }
@@ -146,7 +149,7 @@ fn audio(lib: &Request, key: &str, cue: &str, path: &Path) -> Result<V> {
     if let Some(data) = cached_lipsync(path, &lip) { return Ok(data); }
     let decode = lib.resource_lock(&lib.dir.join("audio").join(hash(key)));
     let guard = decode.acquire();
-    let cached = lib.audio.acquire().as_ref().filter(|v| v.0 == key).map(|v| v.1.clone());
+    let cached = lib.get_audio(key);
     let tracks = if let Some(t) = cached { t } else {
         let studio = bundle(lib, key)?;
         let obj = studio.objects().find(|o| o.class_id() == 49 && [o.name(), o.container()].into_iter().flatten().any(|s| s.to_lowercase().contains(".acb"))).context("未找到语音轨道")?;
@@ -550,6 +553,18 @@ mod motion_tests {
         atomic(&face, b"broken")?;
         assert!(!complete(root, &e, &f));
         Ok(())
+    }
+
+    #[test]
+    fn filename_neutralizes_url_specials_and_superscript_reserved_devices() {
+        for raw in ["vo#1", "a%20b", "x#y%z"] {
+            let clean = filename(raw);
+            assert!(!clean.contains('#') && !clean.contains('%'), "filename({raw:?}) -> {clean:?}");
+        }
+        for dev in ["COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³", "CON", "NUL", "AUX.txt"] {
+            let clean = filename(dev);
+            assert!(clean.starts_with('_'), "expected reserved prefix for {dev:?}, got {clean:?}");
+        }
     }
 
     #[test]

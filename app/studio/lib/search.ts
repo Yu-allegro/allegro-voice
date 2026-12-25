@@ -18,7 +18,7 @@ export const UNIT_OPTIONS: UnitOption[] = [
   { id: 'piapro', label: 'VIRTUAL SINGER' },
 ]
 
-export const UNIT_ALIASES: Record<string, string> = {
+const UNIT_ALIASES: Record<string, string> = {
   light_sound: 'ln l/n leoneed leo/need lns',
   idol: 'mmj moremorejump momojan',
   street: 'vbs vividbadsquad bibibasu',
@@ -27,7 +27,7 @@ export const UNIT_ALIASES: Record<string, string> = {
   piapro: 'vs virtualsinger vocaloid piapro',
 }
 
-export const CHARACTER_ALIASES: Record<number, string> = {
+const CHARACTER_ALIASES: Record<number, string> = {
   1: '星乃一歌 一歌 ichika いちか', 2: '天马咲希 咲希 saki さき',
   3: '望月穗波 望月穂波 穗波 穂波 honami ほなみ', 4: '日野森志步 日野森志歩 志步 志歩 shiho しほ',
   5: '花里实乃理 花里実乃理 实乃理 実乃理 minori みのり', 6: '桐谷遥 遥 haruka はるか',
@@ -64,23 +64,51 @@ const KANJI_PAIRS =
   '约約蜡蠟烛燭儿児兒児阳陽聲声學学会會點点臺台體体條条寫写畫画萬万雙双譯訳' +
   '轉転隨随靜静彌弥'
 
-const KANJI_MAP = new Map<string, string>()
-for (let i = 0; i < KANJI_PAIRS.length; i += 2) KANJI_MAP.set(KANJI_PAIRS[i], KANJI_PAIRS[i + 1])
+const KANJI_CODE_MAP = new Map<number, string>()
+for (let i = 0; i < KANJI_PAIRS.length; i += 2) {
+  KANJI_CODE_MAP.set(KANJI_PAIRS.charCodeAt(i), KANJI_PAIRS[i + 1])
+}
 
-export function normalizeSearchChar(ch: string): string {
+function normalizeSearchChar(ch: string): string {
   const code = ch.codePointAt(0)
   if (code === undefined) return ch
   if (code === 0x3000) return ' '
-  if (code >= 0xff01 && code <= 0xff5e) return String.fromCodePoint(code - 0xfee0).toLowerCase()
-  if (code >= 0x41 && code <= 0x5a) return String.fromCodePoint(code + 0x20)
-  if (code >= 0x30a1 && code <= 0x30f6) return String.fromCodePoint(code - 0x60)
-  return KANJI_MAP.get(ch) ?? ch
+  if (code >= 0xff01 && code <= 0xff5e) {
+    const ascii = code - 0xfee0
+    return String.fromCharCode(ascii >= 0x41 && ascii <= 0x5a ? ascii + 0x20 : ascii)
+  }
+  if (code >= 0x41 && code <= 0x5a) return String.fromCharCode(code + 0x20)
+  if (code >= 0x30a1 && code <= 0x30f6) return String.fromCharCode(code - 0x60)
+  return KANJI_CODE_MAP.get(code) ?? ch
 }
 
 export function normalizeSearchText(text: string): string {
+  const len = text.length
   let out = ''
-  for (const ch of text) out += normalizeSearchChar(ch)
-  return out
+  let last = 0
+  for (let i = 0; i < len; i++) {
+    const c = text.charCodeAt(i)
+    let repl: string | undefined
+    if (c >= 0x41 && c <= 0x5a) {
+      repl = String.fromCharCode(c + 0x20)
+    } else if (c >= 0x30a1 && c <= 0x30f6) {
+      repl = String.fromCharCode(c - 0x60)
+    } else if (c === 0x3000) {
+      repl = ' '
+    } else if (c >= 0xff01 && c <= 0xff5e) {
+      const ascii = c - 0xfee0
+      repl = String.fromCharCode(ascii >= 0x41 && ascii <= 0x5a ? ascii + 0x20 : ascii)
+    } else if (c >= 0x4e00) {
+      repl = KANJI_CODE_MAP.get(c)
+    }
+    if (repl !== undefined) {
+      if (i > last) out += text.slice(last, i)
+      out += repl
+      last = i + 1
+    }
+  }
+  if (last === 0) return text
+  return last < len ? out + text.slice(last) : out
 }
 
 export function tokenizeQuery(raw: string): string[] {

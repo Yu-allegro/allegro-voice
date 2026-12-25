@@ -1,4 +1,4 @@
-export function canvasPass(width: number, height: number, fragment: string, flipY: boolean) {
+function canvasPass(width: number, height: number, fragment: string, flipY: boolean) {
   const canvas = document.createElement('canvas')
   canvas.width = width
   canvas.height = height

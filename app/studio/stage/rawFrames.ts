@@ -36,11 +36,16 @@ export async function sharedFrames(jobId: string, stride: number, request: () =>
   const view = (window as Window & { chrome?: { webview?: WebView } }).chrome?.webview
   if (!view?.releaseBuffer) return
   let timeout = 0
+  let received: ArrayBuffer | undefined
+  let handedOff = false
   let receive: EventListener
   const delivered = new Promise<ArrayBuffer | undefined>((resolve) => {
     receive = (event) => {
       const e = event as SharedEvent
-      if (e.additionalData === jobId) resolve(e.getBuffer())
+      if (e.additionalData === jobId) {
+        received = e.getBuffer()
+        resolve(received)
+      }
     }
     view.addEventListener('sharedbufferreceived', receive)
     timeout = window.setTimeout(resolve, 3000)
@@ -49,13 +54,11 @@ export async function sharedFrames(jobId: string, stride: number, request: () =>
     await request()
     const buffer = await delivered
     if (!buffer) return
-    if (buffer.byteLength !== 2 * stride) {
-      view.releaseBuffer(buffer)
-      return
-    }
+    if (buffer.byteLength !== 2 * stride) return
     const slots: [Uint8Array, Uint8Array] = [
       new Uint8Array(buffer, 0, stride), new Uint8Array(buffer, stride, stride),
     ]
+    handedOff = true
     return { slots, close: () => view.releaseBuffer(buffer) }
   } catch {
     // Older WebView2 runtimes and low-memory systems can use binary IPC.
@@ -63,5 +66,6 @@ export async function sharedFrames(jobId: string, stride: number, request: () =>
   } finally {
     clearTimeout(timeout)
     view.removeEventListener('sharedbufferreceived', receive!)
+    if (received && !handedOff) view.releaseBuffer(received)
   }
 }
